@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Python
+/.venv/
+__pycache__/
+*.pyc
+
+# Swift / Xcode
+.build/
+/app/build/
+/app/DerivedData/
+xcuserdata/
+
+# Java Controller Extension
+/controller-extension/.gradle/
+/controller-extension/build/
+/controller-extension/target/

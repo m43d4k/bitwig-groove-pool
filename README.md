@@ -1,7 +1,12 @@
 # Bitwig Groove Pool
 
-Bitwig Studio 6.1向けのMIDIグルーヴ編集ツール。標準MIDIファイルをテンプレートに、選択中のMIDIクリップのノート位置とベロシティを調整する。
+Bitwig Studio 6.1のClip Launcher向けMIDIグルーヴ編集ツール。標準MIDIファイルをテンプレートに、選択中のクリップのノート位置とベロシティを調整する。macOS 14以降（Apple Silicon）向け。
 
-macOS（Apple Silicon）向けに開発中。
+1. XcodeのSwiftツールチェーンとJDK 25以降を用意し、`sh app/build.sh` と `sh controller-extension/build.sh` を実行する。
+2. `controller-extension/build/GroovePool.bwextension` を `~/Documents/Bitwig Studio/Extensions/` に置く。Bitwigのコントローラー設定で **Groove Pool** を追加する。
+3. `app/build/Groove Pool.app` を開き、Settingsでグルーヴフォルダを指定する。
+4. Mix ViewでLauncherのMIDIクリップを選び、アプリでテンプレートを選択する。**Commit** で確定し、**Cancel** で元のノートに戻す。別のスロットに移動した場合は、元のクリップを再選択してからCancelする。
+
+エイリアスは、Bitwig側でリンクを解除してから使う。初版ではノート位置を1/960拍刻みで扱う。負の位置への移動や、同じ位置・ピッチ・チャンネルに重なる編集はエラーとして停止する。テンプレートはPPQ方式のSMF形式0・1に対応する。
 
 [実装仕様](SPEC.md) · [グルーヴ処理の調査資料](research/RESEARCH.md)

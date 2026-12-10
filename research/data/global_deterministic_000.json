@@ -1,0 +1,323 @@
+{
+  "test_id": "global_deterministic_000",
+  "live_version": "12.4.16",
+  "tempo": 120,
+  "signature": [
+    4,
+    4
+  ],
+  "parameters": {
+    "base": "1/8",
+    "quantize": 50,
+    "timing": 100,
+    "random": 0,
+    "velocity": -100,
+    "global_amount": 0
+  },
+  "groove": {
+    "clip_id": 8,
+    "name": "Groove Research Test",
+    "selected": 0,
+    "has_groove": 0,
+    "groove_id": 0,
+    "looping": 1,
+    "loop_start": 0,
+    "loop_end": 4,
+    "start_marker": 0,
+    "end_marker": 4,
+    "notes": [
+      {
+        "note_id": 3,
+        "pitch": 36,
+        "start_time": 0.375,
+        "duration": 0.0625,
+        "velocity": 102.62625885009766,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 4,
+        "pitch": 36,
+        "start_time": 1.09375,
+        "duration": 0.0625,
+        "velocity": 127,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      }
+    ]
+  },
+  "before": {
+    "clip_id": 16,
+    "name": "Base Mapping Test",
+    "selected": 1,
+    "has_groove": 1,
+    "groove_id": 6,
+    "looping": 1,
+    "loop_start": 0,
+    "loop_end": 8,
+    "start_marker": 0,
+    "end_marker": 8,
+    "notes": [
+      {
+        "note_id": 183,
+        "pitch": 52,
+        "start_time": 0.3125,
+        "duration": 0.0625,
+        "velocity": 120,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 184,
+        "pitch": 53,
+        "start_time": 0.4375,
+        "duration": 0.0625,
+        "velocity": 100,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 185,
+        "pitch": 54,
+        "start_time": 0.5,
+        "duration": 0.0625,
+        "velocity": 95,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 186,
+        "pitch": 55,
+        "start_time": 0.5625,
+        "duration": 0.0625,
+        "velocity": 127,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 187,
+        "pitch": 56,
+        "start_time": 0.6875,
+        "duration": 0.0625,
+        "velocity": 120,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 188,
+        "pitch": 57,
+        "start_time": 0.8125,
+        "duration": 0.0625,
+        "velocity": 82,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 189,
+        "pitch": 58,
+        "start_time": 0.9375,
+        "duration": 0.0625,
+        "velocity": 99,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 190,
+        "pitch": 59,
+        "start_time": 1,
+        "duration": 0.0625,
+        "velocity": 110,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 191,
+        "pitch": 60,
+        "start_time": 1.3125,
+        "duration": 0.0625,
+        "velocity": 18,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 192,
+        "pitch": 61,
+        "start_time": 2.0625,
+        "duration": 0.0625,
+        "velocity": 65,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 193,
+        "pitch": 62,
+        "start_time": 4.6875,
+        "duration": 0.0625,
+        "velocity": 45,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      }
+    ]
+  },
+  "after": {
+    "clip_id": 16,
+    "name": "Base Mapping Test",
+    "selected": 1,
+    "has_groove": 0,
+    "groove_id": 0,
+    "looping": 1,
+    "loop_start": 0,
+    "loop_end": 8,
+    "start_marker": 0,
+    "end_marker": 8,
+    "notes": [
+      {
+        "note_id": 183,
+        "pitch": 52,
+        "start_time": 0.40625,
+        "duration": 0.0625,
+        "velocity": 120,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 184,
+        "pitch": 53,
+        "start_time": 0.46875,
+        "duration": 0.0625,
+        "velocity": 100,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 185,
+        "pitch": 54,
+        "start_time": 0.5,
+        "duration": 0.0625,
+        "velocity": 95,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 186,
+        "pitch": 55,
+        "start_time": 0.53125,
+        "duration": 0.0625,
+        "velocity": 127,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 187,
+        "pitch": 56,
+        "start_time": 0.59375,
+        "duration": 0.0625,
+        "velocity": 120,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 188,
+        "pitch": 57,
+        "start_time": 0.90625,
+        "duration": 0.0625,
+        "velocity": 82,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 189,
+        "pitch": 58,
+        "start_time": 0.96875,
+        "duration": 0.0625,
+        "velocity": 99,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 190,
+        "pitch": 59,
+        "start_time": 1,
+        "duration": 0.0625,
+        "velocity": 110,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 191,
+        "pitch": 60,
+        "start_time": 1.40625,
+        "duration": 0.0625,
+        "velocity": 18,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 192,
+        "pitch": 61,
+        "start_time": 2.03125,
+        "duration": 0.0625,
+        "velocity": 65,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 193,
+        "pitch": 62,
+        "start_time": 4.59375,
+        "duration": 0.0625,
+        "velocity": 45,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      }
+    ]
+  }
+}

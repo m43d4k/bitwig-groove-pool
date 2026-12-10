@@ -1,0 +1,125 @@
+{
+  "test_id": "phase1_commit_check",
+  "live_version": "12.4.16",
+  "tempo": 120,
+  "signature": [
+    4,
+    4
+  ],
+  "parameters": {
+    "quantize": 1.0,
+    "timing": 100.0,
+    "random": 0.0,
+    "velocity": 0.0,
+    "base": "1/16",
+    "global_amount": 100
+  },
+  "groove": {
+    "clip_id": 8,
+    "name": "Groove Research Test",
+    "selected": 1,
+    "has_groove": 0,
+    "groove_id": 0,
+    "looping": 1,
+    "loop_start": 0,
+    "loop_end": 4,
+    "start_marker": 0,
+    "end_marker": 4,
+    "notes": [
+      {
+        "note_id": 3,
+        "pitch": 36,
+        "start_time": 0.375,
+        "duration": 0.0625,
+        "velocity": 102.62625885009766,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 4,
+        "pitch": 36,
+        "start_time": 1.09375,
+        "duration": 0.0625,
+        "velocity": 127,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      }
+    ]
+  },
+  "before": {
+    "clip_id": 11,
+    "name": "Commit Check",
+    "selected": 1,
+    "has_groove": 1,
+    "groove_id": 6,
+    "looping": 1,
+    "loop_start": 0,
+    "loop_end": 4,
+    "start_marker": 0,
+    "end_marker": 4,
+    "notes": [
+      {
+        "note_id": 1,
+        "pitch": 60,
+        "start_time": 0.279999947968698,
+        "duration": 0.125,
+        "velocity": 65,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 2,
+        "pitch": 67,
+        "start_time": 1.0400001040626041,
+        "duration": 0.25,
+        "velocity": 85,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      }
+    ]
+  },
+  "after": {
+    "clip_id": 11,
+    "name": "Commit Check",
+    "selected": 1,
+    "has_groove": 0,
+    "groove_id": 0,
+    "looping": 1,
+    "loop_start": 0,
+    "loop_end": 4,
+    "start_marker": 0,
+    "end_marker": 4,
+    "notes": [
+      {
+        "note_id": 1,
+        "pitch": 60,
+        "start_time": 0.38984999375624374,
+        "duration": 0.0625,
+        "velocity": 65,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      },
+      {
+        "note_id": 2,
+        "pitch": 67,
+        "start_time": 1.1184999895937395,
+        "duration": 0.17109999375624377,
+        "velocity": 85,
+        "mute": 0,
+        "probability": 1,
+        "velocity_deviation": 0,
+        "release_velocity": 64
+      }
+    ]
+  }
+}

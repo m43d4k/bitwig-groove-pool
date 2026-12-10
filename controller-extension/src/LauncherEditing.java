@@ -19,6 +19,7 @@ final class LauncherEditing {
     private static final int TICKS_PER_BEAT = 960;
     private static final int PAGE_SIZE = 4096;
     private static final int SETTLE = 70;
+    private static final int READBACK_ATTEMPTS = 3;
     private static final double VELOCITY_EPSILON = 0.00001;
 
     record Request(String action, String token, List<Edit> notes) {}
@@ -27,7 +28,14 @@ final class LauncherEditing {
     record Snapshot(String token, String name, double loopStart, double loopLength, double length, List<Note> notes) {}
     record Status(boolean selected, String name, String token, boolean targetSelected) {}
     private record Cell(int tick, int pitch, int channel) {}
-    private record Move(int index, Cell from, Cell to) {}
+    private record Change(int index, Note before, Note after) {
+        Cell from() { return cell(before.start(), before); }
+        Cell to() { return cell(after.start(), after); }
+        boolean moves() { return !from().equals(to()); }
+        int firstTick() { return Math.min(from().tick(), to().tick()); }
+        int lastTick() { return Math.max(from().tick(), to().tick()); }
+    }
+    private enum Readback { APPLIED, UNCHANGED, UNCONFIRMED }
 
     private final ControllerHost host;
     private final Clip selected;
@@ -36,6 +44,7 @@ final class LauncherEditing {
     private final StringValue selectedName;
     private final BooleanValue sameSlot;
     private final Set<Cell> notesInPage = new HashSet<>();
+    private final List<Change> pending = new ArrayList<>();
     private Snapshot original;
     private ArrayList<Note> current;
     private int viewStart;
@@ -165,10 +174,20 @@ final class LauncherEditing {
 
     private void apply(List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
         checkTarget();
+        if (pending.isEmpty()) {
+            applyConfirmed(desired, cancel, reply);
+        } else {
+            later(reply, () -> reconcile(true, READBACK_ATTEMPTS, reply, () -> applyConfirmed(desired, cancel, reply)));
+        }
+    }
+
+    private void applyConfirmed(List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
+        checkTarget();
         if (desired == null || desired.size() != current.size()) {
             throw new IllegalArgumentException("The edit does not match the notes in this session.");
         }
-        var planned = new ArrayList<Move>();
+        var planned = new ArrayList<Change>();
+        var velocities = new ArrayList<Change>();
         var positions = new HashSet<Cell>();
         var occupied = new HashSet<Cell>();
         for (int i = 0; i < current.size(); i++) {
@@ -184,18 +203,25 @@ final class LauncherEditing {
             if (!positions.add(destination) || !occupied.add(source)) {
                 throw new IllegalArgumentException("Two notes share the same position, pitch and channel on the Bitwig grid.");
             }
+            Note moved = from;
             if (!source.equals(destination)) {
                 if (Math.abs((long) source.tick() - destination.tick()) >= PAGE_SIZE) {
                     throw new IllegalArgumentException("The note movement is larger than Bitwig's edit window.");
                 }
-                planned.add(new Move(i, source, destination));
+                moved = new Note(destination.tick() / (double) TICKS_PER_BEAT,
+                        from.length(), from.pitch(), from.channel(), from.velocity());
+                planned.add(new Change(i, from, moved));
+            }
+            if (!sameVelocity(from.velocity(), edit.velocity())) {
+                velocities.add(new Change(i, moved,
+                        new Note(moved.start(), moved.length(), moved.pitch(), moved.channel(), edit.velocity())));
             }
         }
-        var ordered = new ArrayList<Move>();
+        var ordered = new ArrayList<Change>();
         while (!planned.isEmpty()) {
             int previousCount = planned.size();
             for (var it = planned.iterator(); it.hasNext();) {
-                Move move = it.next();
+                Change move = it.next();
                 if (occupied.add(move.to())) {
                     occupied.remove(move.from());
                     ordered.add(move);
@@ -206,70 +232,113 @@ final class LauncherEditing {
                 throw new IllegalArgumentException("The notes cannot exchange positions in-place on the Bitwig grid.");
             }
         }
-        moveNext(ordered, 0, desired, cancel, reply);
+        velocities.sort(Comparator.comparingDouble(change -> change.before().start()));
+        ordered.addAll(velocities);
+        writeNext(ordered, 0, cancel, reply);
     }
 
-    private void moveNext(List<Move> moves, int index, List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
-        if (index == moves.size()) {
-            setVelocities(0, desired, cancel, reply);
-            return;
-        }
-        Move move = moves.get(index);
-        int first = Math.min(move.from().tick(), move.to().tick());
-        int last = Math.max(move.from().tick(), move.to().tick());
-        int windowStart = Math.max(0, last - PAGE_SIZE + 1);
-        if (viewStart <= first && last - viewStart < PAGE_SIZE) {
-            windowStart = viewStart;
-        }
-        showWindow(windowStart, reply, () -> {
-            checkTarget();
-            if (isNote(step(move.to()))) {
-                throw new IllegalStateException("A destination step is occupied. No note at that step was overwritten.");
-            }
-            Note note = current.get(move.index());
-            checkNote(step(move.from()), note);
-            target.moveStep(note.channel(), move.from().tick() - viewStart, note.pitch(),
-                    move.to().tick() - move.from().tick(), 0);
-            later(reply, () -> {
-                checkPinned();
-                checkNote(step(move.to()), note);
-                current.set(move.index(), new Note(move.to().tick() / (double) TICKS_PER_BEAT,
-                        note.length(), note.pitch(), note.channel(), note.velocity()));
-                moveNext(moves, index + 1, desired, cancel, reply);
-            });
-        });
-    }
-
-    private void setVelocities(int index, List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
-        while (index < current.size() && sameVelocity(current.get(index).velocity(), desired.get(index).velocity())) {
-            index++;
-        }
-        if (index == current.size()) {
+    private void writeNext(List<Change> changes, int index, boolean cancel, CompletableFuture<Object> reply) {
+        if (index == changes.size()) {
             if (cancel) {
                 release();
             }
             reply.complete(status());
             return;
         }
-        int noteIndex = index;
-        Note note = current.get(index);
-        double requested = desired.get(index).velocity();
-        Cell location = cell(note.start(), note);
-        int windowStart = location.tick() >= viewStart && location.tick() - viewStart < PAGE_SIZE
-                ? viewStart : location.tick() / PAGE_SIZE * PAGE_SIZE;
+        Change first = changes.get(index);
+        int windowStart = fits(first, viewStart) ? viewStart : windowStart(first);
+        int end = batchEnd(changes, index, windowStart);
         showWindow(windowStart, reply, () -> {
             checkTarget();
-            var step = step(location);
-            checkNote(step, note);
-            step.setVelocity(requested / 127);
-            later(reply, () -> {
-                checkPinned();
-                var changed = new Note(note.start(), note.length(), note.pitch(), note.channel(), requested);
-                checkNote(step(location), changed);
-                current.set(noteIndex, changed);
-                setVelocities(noteIndex + 1, desired, cancel, reply);
-            });
+            List<Change> batch = changes.subList(index, end);
+            for (Change change : batch) {
+                if (change.moves() && isNote(step(change.to()))) {
+                    throw new IllegalStateException("A destination step is occupied. No note at that step was overwritten.");
+                }
+                if (!matches(step(change.from()), change.before())) {
+                    throw new IllegalStateException("A note changed in Bitwig. The requested edit was stopped.");
+                }
+            }
+            for (Change change : batch) {
+                checkTarget();
+                issue(change);
+            }
+            later(reply, () -> reconcile(false, READBACK_ATTEMPTS, reply, () -> writeNext(changes, end, cancel, reply)));
         });
+    }
+
+    private static boolean fits(Change change, int windowStart) {
+        return windowStart <= change.firstTick() && change.lastTick() - windowStart < PAGE_SIZE;
+    }
+
+    private static int windowStart(Change change) {
+        int page = change.firstTick() / PAGE_SIZE * PAGE_SIZE;
+        return fits(change, page) ? page : change.lastTick() - PAGE_SIZE + 1;
+    }
+
+    private static int batchEnd(List<Change> changes, int start, int windowStart) {
+        var touched = new HashSet<Cell>();
+        int end = start;
+        // Only independent writes can share a readback. A move into another move's source needs a fresh view.
+        while (end < changes.size()) {
+            Change change = changes.get(end);
+            if (!fits(change, windowStart) || touched.contains(change.from()) || touched.contains(change.to())) {
+                break;
+            }
+            touched.add(change.from());
+            touched.add(change.to());
+            end++;
+        }
+        return end;
+    }
+
+    private void issue(Change change) {
+        // Put the write on record before calling Bitwig so a failed call or readback can be reconciled later.
+        if (change.moves()) {
+            Cell from = change.from();
+            pending.add(change);
+            target.moveStep(from.channel(), from.tick() - viewStart, from.pitch(), change.to().tick() - from.tick(), 0);
+        } else {
+            NoteStep source = step(change.from());
+            pending.add(change);
+            source.setVelocity(change.after().velocity() / 127);
+        }
+    }
+
+    private void reconcile(boolean recovering, int attempts, CompletableFuture<Object> reply, Runnable next) {
+        checkPinned();
+        for (var it = pending.iterator(); it.hasNext();) {
+            Change change = it.next();
+            Readback observed = readback(change);
+            if (observed == Readback.APPLIED) {
+                current.set(change.index(), change.after());
+                it.remove();
+            } else if (recovering && attempts == 1 && observed == Readback.UNCHANGED) {
+                it.remove();
+            }
+        }
+        if (pending.isEmpty()) {
+            next.run();
+        } else if (attempts > 1) {
+            later(reply, () -> reconcile(recovering, attempts - 1, reply, next));
+        } else {
+            throw new IllegalStateException("Bitwig's last note changes could not be confirmed. The edit is still open.");
+        }
+    }
+
+    private Readback readback(Change change) {
+        NoteStep source = step(change.from());
+        if (!change.moves()) {
+            if (matches(source, change.after())) {
+                return Readback.APPLIED;
+            }
+            return matches(source, change.before()) ? Readback.UNCHANGED : Readback.UNCONFIRMED;
+        }
+        NoteStep destination = step(change.to());
+        if (!isNote(source) && matches(destination, change.after())) {
+            return Readback.APPLIED;
+        }
+        return matches(source, change.before()) && !isNote(destination) ? Readback.UNCHANGED : Readback.UNCONFIRMED;
     }
 
     private void showWindow(int wanted, CompletableFuture<Object> reply, Runnable inspect) {
@@ -299,11 +368,9 @@ final class LauncherEditing {
         return Math.abs(first - second) <= VELOCITY_EPSILON;
     }
 
-    private static void checkNote(NoteStep step, Note note) {
-        if (!isNote(step) || Math.abs(step.duration() - note.length()) > 1e-6
-                || !sameVelocity(step.velocity() * 127, note.velocity())) {
-            throw new IllegalStateException("A note changed in Bitwig. The requested edit was stopped.");
-        }
+    private static boolean matches(NoteStep step, Note note) {
+        return isNote(step) && Math.abs(step.duration() - note.length()) <= 1e-6
+                && sameVelocity(step.velocity() * 127, note.velocity());
     }
 
     private void checkTarget() {
@@ -329,6 +396,7 @@ final class LauncherEditing {
         target.isPinned().set(false);
         original = null;
         current = null;
+        pending.clear();
     }
 
     private void later(CompletableFuture<Object> reply, Runnable action) {

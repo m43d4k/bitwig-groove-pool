@@ -1,0 +1,374 @@
+package groovepool;
+
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.BiFunction;
+
+import com.bitwig.extension.callback.NoteStepChangedCallback;
+import com.bitwig.extension.controller.api.Clip;
+import com.bitwig.extension.controller.api.ClipLauncherSlot;
+import com.bitwig.extension.controller.api.ControllerHost;
+import com.bitwig.extension.controller.api.CursorTrack;
+import com.bitwig.extension.controller.api.NoteStep;
+import com.bitwig.extension.controller.api.PinnableCursorClip;
+import com.bitwig.extension.controller.api.SettableBeatTimeValue;
+import com.bitwig.extension.controller.api.SettableBooleanValue;
+import com.bitwig.extension.controller.api.StringValue;
+
+final class LauncherEditingTest {
+    public static void main(String[] args) {
+        List<String> tests = args.length == 0
+                ? List.of("velocity", "move", "cancel", "partial", "delayed", "unknown", "batching", "dependency", "windows")
+                : List.of(args);
+        for (String name : tests) {
+            switch (name) {
+                case "velocity" -> restoresAfterFailedRead(false);
+                case "move" -> restoresAfterFailedRead(true);
+                case "cancel" -> retriesAnUnconfirmedCancel();
+                case "partial" -> restoresAfterPartialBatch();
+                case "delayed" -> waitsForDelayedWrites();
+                case "unknown" -> doesNotOverwriteAnUnexpectedNote();
+                case "batching" -> batchesIndependentChanges();
+                case "dependency" -> separatesDependentMoves();
+                case "windows" -> separatesWindows();
+                default -> throw new IllegalArgumentException(name);
+            }
+            System.out.println("Passed: " + name);
+        }
+    }
+
+    private static void restoresAfterFailedRead(boolean move) {
+        var fixture = new Fixture(Map.of(new Cell(20, 60, 0), 96.0));
+        String token = fixture.begin().token();
+        fixture.failNextReadback = true;
+        expectFailure(() -> fixture.preview(token, List.of(edit(move ? 28 : 20, 70))), "Injected readback failure");
+        fixture.originalSlotSelected = false;
+        expectFailure(() -> fixture.request("cancel", token, null),
+                "Select the original Launcher clip before changing or restoring it.");
+        fixture.originalSlotSelected = true;
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(Map.of(new Cell(20, 60, 0), 96.0));
+    }
+
+    private static void retriesAnUnconfirmedCancel() {
+        var originals = Map.of(new Cell(20, 60, 0), 96.0);
+        var fixture = new Fixture(originals);
+        String token = fixture.begin().token();
+        fixture.preview(token, List.of(edit(20, 70)));
+        fixture.failNextReadback = true;
+        expectFailure(() -> fixture.request("cancel", token, null), "Injected readback failure");
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(originals);
+    }
+
+    private static void restoresAfterPartialBatch() {
+        var originals = Map.of(new Cell(20, 60, 0), 96.0, new Cell(30, 61, 0), 94.0);
+        var fixture = new Fixture(originals);
+        String token = fixture.begin().token();
+        fixture.throwOnWrite = 2;
+        expectFailure(() -> fixture.preview(token, List.of(edit(28, 96), edit(38, 94))), "Injected write failure");
+        fixture.flush();
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(originals);
+    }
+
+    private static void waitsForDelayedWrites() {
+        var fixture = new Fixture(Map.of(new Cell(20, 60, 0), 96.0));
+        String token = fixture.begin().token();
+        fixture.callbacksBeforeWrites = 2;
+        fixture.preview(token, List.of(edit(20, 70)));
+        fixture.checkNotes(Map.of(new Cell(20, 60, 0), 70.0));
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(Map.of(new Cell(20, 60, 0), 96.0));
+    }
+
+    private static void doesNotOverwriteAnUnexpectedNote() {
+        var cell = new Cell(20, 60, 0);
+        var fixture = new Fixture(Map.of(cell, 96.0));
+        String token = fixture.begin().token();
+        fixture.failNextReadback = true;
+        expectFailure(() -> fixture.preview(token, List.of(edit(20, 70))), "Injected readback failure");
+        fixture.notes.put(cell, 83.0);
+        expectFailure(() -> fixture.request("cancel", token, null),
+                "Bitwig's last note changes could not be confirmed. The edit is still open.");
+        fixture.checkNotes(Map.of(cell, 83.0));
+        var status = (LauncherEditing.Status) fixture.request("status", null, null);
+        check(token.equals(status.token()), "An unresolved edit must remain open");
+    }
+
+    private static void batchesIndependentChanges() {
+        var original = new HashMap<Cell, Double>();
+        var expected = new HashMap<Cell, Double>();
+        var edits = new ArrayList<LauncherEditing.Edit>();
+        for (int index = 0; index < 100; index++) {
+            int tick = index * 10;
+            original.put(new Cell(tick, 60, 0), 96.0);
+            expected.put(new Cell(tick + 2, 60, 0), 70.0);
+            edits.add(edit(tick + 2, 70));
+        }
+        var fixture = new Fixture(original);
+        String token = fixture.begin().token();
+        int before = fixture.scheduledCount;
+        fixture.preview(token, edits);
+        fixture.checkNotes(expected);
+        check(fixture.scheduledCount - before <= 2, "100 independent moves and velocity writes require at most two waits");
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(original);
+    }
+
+    private static void separatesDependentMoves() {
+        var originals = Map.of(new Cell(20, 60, 0), 96.0, new Cell(30, 60, 0), 75.0);
+        var fixture = new Fixture(originals);
+        String token = fixture.begin().token();
+        fixture.preview(token, List.of(edit(30, 96), edit(40, 75)));
+        fixture.checkNotes(Map.of(new Cell(30, 60, 0), 96.0, new Cell(40, 60, 0), 75.0));
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(originals);
+    }
+
+    private static void separatesWindows() {
+        var originals = Map.of(new Cell(20, 60, 0), 96.0, new Cell(4088, 60, 0), 90.0, new Cell(4120, 61, 0), 75.0);
+        var fixture = new Fixture(originals);
+        var snapshot = fixture.begin();
+        check(snapshot.notes().size() == originals.size(), "Read all pages of the selected clip");
+        fixture.preview(snapshot.token(), List.of(edit(30, 105), edit(4098, 91), edit(4130, 72)));
+        fixture.checkNotes(Map.of(new Cell(30, 60, 0), 105.0, new Cell(4098, 60, 0), 91.0, new Cell(4130, 61, 0), 72.0));
+        fixture.request("cancel", snapshot.token(), null);
+        fixture.checkNotes(originals);
+    }
+
+    private static LauncherEditing.Edit edit(int tick, double velocity) {
+        return new LauncherEditing.Edit(tick / 960.0, velocity);
+    }
+
+    private static void expectFailure(Runnable request, String message) {
+        try {
+            request.run();
+        } catch (CompletionException error) {
+            check(error.getCause().getMessage().equals(message), "Unexpected error: " + error.getCause());
+            return;
+        }
+        throw new AssertionError("The request unexpectedly succeeded");
+    }
+
+    private static void check(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+
+    private record Cell(int tick, int pitch, int channel) {}
+
+    private static final class Fixture {
+        private static final int GRID_WIDTH = 4096;
+        private final Map<Cell, Double> notes;
+        private final ArrayDeque<Runnable> scheduled = new ArrayDeque<>();
+        private final ArrayDeque<Runnable> writes = new ArrayDeque<>();
+        private final LauncherEditing editing;
+        private NoteStepChangedCallback observer;
+        private Set<Cell> visible = Set.of();
+        private boolean originalSlotSelected = true;
+        private boolean pinned;
+        private boolean failNextReadback;
+        private boolean failRead;
+        private int scheduledCount;
+        private int writeCount;
+        private int throwOnWrite;
+        private int callbacksBeforeWrites;
+        private int viewStart;
+
+        Fixture(Map<Cell, Double> originals) {
+            notes = new HashMap<>(originals);
+            double clipLength = originals.keySet().stream().anyMatch(cell -> cell.tick() >= GRID_WIDTH) ? 8 : 4;
+            var slot = proxy(ClipLauncherSlot.class, (method, args) -> switch (method.getName()) {
+                case "isSelected", "createEqualsValue" -> proxy(SettableBooleanValue.class,
+                        (valueMethod, ignored) -> valueMethod.getName().equals("get") ? originalSlotSelected : null);
+                case "name" -> proxy(StringValue.class, (nameMethod, ignored) ->
+                        nameMethod.getName().equals("get") ? "Fixture" : null);
+                default -> throw new AssertionError(method);
+            });
+            var selected = proxy(Clip.class, (method, args) -> switch (method.getName()) {
+                case "exists" -> booleanValue(true);
+                case "clipLauncherSlot" -> slot;
+                default -> throw new AssertionError(method);
+            });
+            var target = proxy(PinnableCursorClip.class, (method, args) -> switch (method.getName()) {
+                case "exists" -> booleanValue(true);
+                case "clipLauncherSlot" -> slot;
+                case "isPinned" -> proxy(SettableBooleanValue.class, this::pin);
+                case "getPlayStop", "getLoopLength" -> beatTime(clipLength);
+                case "getPlayStart", "getLoopStart" -> beatTime(0);
+                case "setStepSize", "scrollToKey", "selectClip" -> null;
+                case "scrollToStep" -> {
+                    viewStart = (int) args[0];
+                    notifyObserver();
+                    yield null;
+                }
+                case "addNoteStepObserver" -> {
+                    observer = (NoteStepChangedCallback) args[0];
+                    notifyObserver();
+                    yield null;
+                }
+                case "getStep" -> {
+                    if (failRead) {
+                        failRead = false;
+                        throw new IllegalStateException("Injected readback failure");
+                    }
+                    yield noteStep(new Cell(viewStart + (int) args[1], (int) args[2], (int) args[0]));
+                }
+                case "moveStep" -> {
+                    int from = viewStart + (int) args[1];
+                    var source = new Cell(from, (int) args[2], (int) args[0]);
+                    var destination = new Cell(from + (int) args[3], source.pitch(), source.channel());
+                    write(() -> {
+                        check(!notes.containsKey(destination), "Occupied destination: " + destination);
+                        Double velocity = notes.remove(source);
+                        check(velocity != null, "Missing source: " + source);
+                        notes.put(destination, velocity);
+                    });
+                    yield null;
+                }
+                default -> throw new AssertionError(method);
+            });
+            var host = proxy(ControllerHost.class, (method, args) -> switch (method.getName()) {
+                case "createLauncherCursorClip" -> selected;
+                case "createCursorTrack" -> proxy(CursorTrack.class, (trackMethod, ignored) -> {
+                    check(trackMethod.getName().equals("createLauncherCursorClip"), trackMethod.toString());
+                    return target;
+                });
+                case "scheduleTask" -> {
+                    scheduledCount++;
+                    scheduled.add((Runnable) args[0]);
+                    yield null;
+                }
+                default -> throw new AssertionError(method);
+            });
+            editing = new LauncherEditing(host);
+        }
+
+        private Object pin(Method method, Object[] args) {
+            return switch (method.getName()) {
+                case "get" -> pinned;
+                case "set" -> { pinned = (boolean) args[0]; yield null; }
+                default -> throw new AssertionError(method);
+            };
+        }
+
+        private NoteStep noteStep(Cell cell) {
+            return proxy(NoteStep.class, (method, args) -> switch (method.getName()) {
+                case "x" -> cell.tick() - viewStart;
+                case "y" -> cell.pitch();
+                case "channel" -> cell.channel();
+                case "duration" -> 0.0625;
+                case "velocity" -> notes.getOrDefault(cell, 0.0) / 127;
+                case "state" -> enumConstant(method.getReturnType(), notes.containsKey(cell) ? "NoteOn" : "Empty");
+                case "setVelocity" -> {
+                    double velocity = (double) args[0] * 127;
+                    write(() -> notes.put(cell, velocity));
+                    yield null;
+                }
+                default -> throw new AssertionError(method);
+            });
+        }
+
+        private void notifyObserver() {
+            if (observer == null) {
+                return;
+            }
+            Set<Cell> updated = new HashSet<>();
+            for (Cell cell : notes.keySet()) {
+                int tick = cell.tick() - viewStart;
+                if (tick >= 0 && tick < GRID_WIDTH) {
+                    updated.add(new Cell(tick, cell.pitch(), cell.channel()));
+                }
+            }
+            var changed = new HashSet<>(visible);
+            changed.addAll(updated);
+            for (Cell cell : changed) {
+                observer.noteStepChanged(noteStep(new Cell(cell.tick() + viewStart, cell.pitch(), cell.channel())));
+            }
+            visible = updated;
+        }
+
+        private void write(Runnable action) {
+            if (++writeCount == throwOnWrite) {
+                throw new IllegalStateException("Injected write failure");
+            }
+            writes.add(action);
+        }
+
+        private void flush() {
+            if (writes.isEmpty()) {
+                return;
+            }
+            if (callbacksBeforeWrites > 0) {
+                callbacksBeforeWrites--;
+                return;
+            }
+            while (!writes.isEmpty()) {
+                writes.remove().run();
+            }
+            notifyObserver();
+            if (failNextReadback) {
+                failNextReadback = false;
+                failRead = true;
+            }
+        }
+
+        private LauncherEditing.Snapshot begin() {
+            return (LauncherEditing.Snapshot) request("begin", null, null);
+        }
+
+        private void preview(String token, List<LauncherEditing.Edit> notes) {
+            request("preview", token, notes);
+        }
+
+        private Object request(String action, String token, List<LauncherEditing.Edit> edits) {
+            var result = new CompletableFuture<Object>();
+            editing.handle(new LauncherEditing.Request(action, token, edits), result);
+            while (!result.isDone()) {
+                check(!scheduled.isEmpty(), "Request completed without a reply");
+                flush();
+                scheduled.remove().run();
+            }
+            return result.join();
+        }
+
+        private void checkNotes(Map<Cell, Double> expected) {
+            check(notes.keySet().equals(expected.keySet()), "Unexpected note positions: " + notes);
+            expected.forEach((cell, velocity) -> check(Math.abs(notes.get(cell) - velocity) < 1e-5,
+                    "Unexpected velocity at " + cell + ": " + notes.get(cell)));
+        }
+    }
+
+    private static SettableBooleanValue booleanValue(boolean value) {
+        return proxy(SettableBooleanValue.class, (method, args) -> method.getName().equals("get") ? value : null);
+    }
+
+    private static SettableBeatTimeValue beatTime(double value) {
+        return proxy(SettableBeatTimeValue.class, (method, args) -> method.getName().equals("get") ? value : null);
+    }
+
+    private static Object enumConstant(Class<?> type, String name) {
+        for (Object value : type.getEnumConstants()) {
+            if (((Enum<?>) value).name().equals(name)) {
+                return value;
+            }
+        }
+        throw new AssertionError(name);
+    }
+
+    private static <T> T proxy(Class<T> type, BiFunction<Method, Object[], Object> handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (object, method, args) ->
+                method.getName().equals("markInterested") ? null : handler.apply(method, args)));
+    }
+}

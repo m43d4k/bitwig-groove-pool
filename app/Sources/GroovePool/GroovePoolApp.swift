@@ -32,6 +32,10 @@ private struct EditorView: View {
                 Text(editor.connectionLabel)
                     .font(.callout)
                 Spacer()
+                if !editor.connected {
+                    Button("Reconnect", action: editor.reconnect)
+                        .controlSize(.small)
+                }
                 SettingsLink { Image(systemName: "gearshape").accessibilityLabel("Settings") }
             }
             Text(editor.clipLabel).font(.headline).lineLimit(1)
@@ -90,7 +94,8 @@ private struct EditorView: View {
         .onChange(of: editor.alwaysOnTop) { updateWindow() }
         .onChange(of: editor.selection) { editor.selectTemplate() }
         .onChange(of: editor.parameters) { editor.parametersChanged() }
-        .task { await editor.poll() }
+        .onAppear(perform: editor.watchBitwig)
+        .onDisappear(perform: editor.disconnect)
     }
 
     private func parameter(_ title: String, _ value: Binding<Double>, range: ClosedRange<Double> = 0...100) -> some View {

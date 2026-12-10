@@ -8,6 +8,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
+import com.bitwig.extension.callback.BooleanValueChangedCallback;
+import com.bitwig.extension.callback.StringValueChangedCallback;
 import com.bitwig.extension.controller.api.BooleanValue;
 import com.bitwig.extension.controller.api.Clip;
 import com.bitwig.extension.controller.api.ControllerHost;
@@ -98,7 +100,17 @@ final class LauncherEditing {
         });
     }
 
-    private Status status() {
+    void observeStatus(Runnable changed) {
+        var booleanChanged = (BooleanValueChangedCallback) value -> changed.run();
+        selected.exists().addValueObserver(booleanChanged);
+        selectedSlot.addValueObserver(booleanChanged);
+        selectedName.addValueObserver((StringValueChangedCallback) value -> changed.run());
+        sameSlot.addValueObserver(booleanChanged);
+        target.exists().addValueObserver(booleanChanged);
+        target.isPinned().addValueObserver(booleanChanged);
+    }
+
+    Status status() {
         boolean available = selected.exists().get() && selectedSlot.get();
         return new Status(available, available ? selectedName.get() : "", original == null ? null : original.token(),
                 available && target.exists().get() && target.isPinned().get() && sameSlot.get());

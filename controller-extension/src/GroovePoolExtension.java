@@ -1,27 +1,22 @@
 package groovepool;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.bitwig.extension.controller.ControllerExtension;
 import com.bitwig.extension.controller.api.ControllerHost;
-import com.google.gson.Gson;
-import com.google.gson.JsonSyntaxException;
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
 
 final class GroovePoolExtension extends ControllerExtension {
-    private static final int PORT = 49742;
-    private static final int MAX_BYTES = 8 * 1024 * 1024;
     private final ControllerHost host;
-    private final Gson gson = new Gson();
-    private final ConcurrentLinkedQueue<Runnable> requests = new ConcurrentLinkedQueue<>();
-    private HttpServer server;
+    private final AtomicBoolean scheduled = new AtomicBoolean();
     private LauncherEditing editing;
+    private LoopbackBridge bridge;
+    private LoopbackBridge.Peer lastPeer;
+    private LauncherEditing.Status lastStatus;
+    private boolean handling;
+    private volatile boolean stopped;
 
     GroovePoolExtension(GroovePoolDefinition definition, ControllerHost host) {
         super(definition, host);
@@ -32,73 +27,80 @@ final class GroovePoolExtension extends ControllerExtension {
     public void init() {
         editing = new LauncherEditing(host);
         try {
-            server = HttpServer.create(new InetSocketAddress("127.0.0.1", PORT), 0);
-            server.createContext("/edit", this::handle);
-            server.start();
+            var directory = Path.of(System.getProperty("user.home"), "Library", "Caches", "local.bitwig.groovepool");
+            bridge = new LoopbackBridge(LoopbackBridge.PORT, directory, this::scheduleDrain);
+            bridge.start();
         } catch (IOException error) {
-            throw new IllegalStateException("Cannot open Groove Pool's local port " + PORT, error);
+            if (bridge != null) {
+                bridge.close();
+            }
+            throw new IllegalStateException("Cannot start Groove Pool's local connection on port " + LoopbackBridge.PORT, error);
         }
-        pollRequests();
+        editing.observeStatus(() -> {
+            if (bridge.peer() != null) {
+                scheduleDrain();
+            }
+        });
     }
 
-    private void pollRequests() {
-        var request = requests.poll();
-        if (request != null) {
-            request.run();
-        }
-        host.scheduleTask(this::pollRequests, 20);
-    }
-
-    private void handle(HttpExchange exchange) throws IOException {
-        try (exchange) {
-            if (!exchange.getRequestMethod().equals("POST")
-                    || !"application/json".equalsIgnoreCase(exchange.getRequestHeaders().getFirst("Content-Type"))
-                    || !exchange.getRequestURI().getPath().equals("/edit")) {
-                send(exchange, 400, new Failure("Expected a JSON edit request."));
-                return;
-            }
-            var payload = exchange.getRequestBody().readNBytes(MAX_BYTES + 1);
-            if (payload.length > MAX_BYTES) {
-                send(exchange, 413, new Failure("The edit request is too large."));
-                return;
-            }
-            LauncherEditing.Request request;
-            try {
-                request = gson.fromJson(new String(payload, StandardCharsets.UTF_8), LauncherEditing.Request.class);
-                if (request == null || request.action() == null) {
-                    throw new JsonSyntaxException("Missing action");
-                }
-            } catch (JsonSyntaxException error) {
-                send(exchange, 400, new Failure("Invalid edit request."));
-                return;
-            }
-            var reply = new CompletableFuture<Object>();
-            requests.add(() -> editing.handle(request, reply));
-            try {
-                send(exchange, 200, reply.get());
-            } catch (ExecutionException error) {
-                send(exchange, 409, new Failure(error.getCause().getMessage()));
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-            }
+    private void scheduleDrain() {
+        if (!stopped && scheduled.compareAndSet(false, true)) {
+            // scheduleTask hands work to Bitwig's controller thread. No task is armed while idle.
+            host.scheduleTask(this::drain, 0);
         }
     }
 
-    private void send(HttpExchange exchange, int status, Object body) throws IOException {
-        byte[] data = gson.toJson(body).getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "application/json");
-        exchange.sendResponseHeaders(status, data.length);
-        exchange.getResponseBody().write(data);
+    private void drain() {
+        scheduled.set(false);
+        if (stopped) {
+            return;
+        }
+        var peer = bridge.peer();
+        publishStatus(peer);
+        if (handling || peer == null) {
+            return;
+        }
+        var command = peer.nextCommand();
+        if (command == null) {
+            return;
+        }
+        handling = true;
+        var reply = new CompletableFuture<Object>();
+        reply.whenComplete((result, error) -> {
+            handling = false;
+            var connected = bridge.peer();
+            publishStatus(connected);
+            String message = error == null ? null : error.getMessage();
+            if (error != null && message == null) {
+                message = "Bitwig could not finish the request.";
+            }
+            peer.send(LoopbackBridge.Message.reply(command.id(), result, message));
+            if (connected != null && connected.hasCommands()) {
+                scheduleDrain();
+            }
+        });
+        editing.handle(command.request(), reply);
+    }
+
+    private void publishStatus(LoopbackBridge.Peer peer) {
+        if (peer == null) {
+            return;
+        }
+        var status = editing.status();
+        if (peer != lastPeer || !status.equals(lastStatus)) {
+            lastPeer = peer;
+            lastStatus = status;
+            peer.send(LoopbackBridge.Message.event(status));
+        }
     }
 
     @Override public void flush() {}
 
     @Override
     public void exit() {
-        if (server != null) {
-            server.stop(0);
+        stopped = true;
+        if (bridge != null) {
+            bridge.close();
         }
     }
-
-    private record Failure(String error) {}
 }

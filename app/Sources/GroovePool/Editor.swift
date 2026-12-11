@@ -13,14 +13,17 @@ final class Editor {
     private(set) var libraryDirectory = ""
     private(set) var entries: [TemplateLibrary.Entry] = []
     private(set) var busy = false
-    private(set) var message: String?
+    private var libraryError: String?
+    private var editError: String?
     private let bridge = Bridge()
     private var status: Bridge.Status?
     private var snapshot: Bridge.Snapshot?
     private var template: GrooveTemplate?
+    private var previewTemplate: (url: URL, template: GrooveTemplate)?
     private var random: [(Double, Double)] = []
     private var queuedPreview = false
     private var finishing = false
+    private var discardToken: String?
 
     init() {
         let defaults = UserDefaults.standard
@@ -35,20 +38,31 @@ final class Editor {
 
     var connected: Bool { status != nil }
     var connectionLabel: String { connected ? "Bitwig connected" : "Bitwig disconnected" }
+    var message: String? { libraryError ?? editError }
     var clipLabel: String {
         if let snapshot { return Self.clipLabel(snapshot.name) }
         if let status, status.selected { return Self.clipLabel(status.name) }
         return "Select a Launcher MIDI clip"
     }
 
-    var canCommit: Bool { status?.token != nil && !busy }
-    var canCancel: Bool { canCommit && status?.targetSelected == true }
+    var previewLabel: String? {
+        guard snapshot != nil, let previewTemplate, previewTemplate.url != selection else { return nil }
+        return "Previewing: \(previewTemplate.url.deletingPathExtension().lastPathComponent)"
+    }
+
+    var canPreview: Bool {
+        guard !busy, template != nil, let status, status.selected else { return false }
+        return status.token == nil || (canCommit && snapshot?.token == status.token)
+    }
+
+    var canCancel: Bool { !busy && status?.token != nil }
+    var canCommit: Bool { canCancel && status?.targetSelected == true && discardToken == nil }
 
     func watchBitwig() {
         do {
             try bridge.start { [weak self] status in self?.receiveStatus(status) }
         } catch {
-            message = error.localizedDescription
+            editError = error.localizedDescription
         }
     }
 
@@ -60,10 +74,21 @@ final class Editor {
     }
 
     private func receiveStatus(_ updated: Bridge.Status?) {
+        let wasDisconnected = status == nil
         status = updated
-        if let updated, updated.token != snapshot?.token {
-            snapshot = nil
+        guard let updated else { return }
+        if let snapshot, updated.token != snapshot.token {
+            self.snapshot = nil
+            previewTemplate = nil
             random = []
+        }
+        if updated.token != discardToken { discardToken = nil }
+        if let token = updated.token, !updated.targetSelected, discardToken == nil {
+            discardToken = token
+            queuedPreview = false
+            cancelAfterSwitch()
+        } else if wasDisconnected {
+            cancelAfterSwitch()
         }
     }
 
@@ -84,10 +109,10 @@ final class Editor {
         guard !libraryDirectory.isEmpty else { return }
         do {
             entries = try TemplateLibrary.entries(in: URL(fileURLWithPath: libraryDirectory, isDirectory: true))
-            message = nil
+            libraryError = nil
         } catch {
             entries = []
-            message = error.localizedDescription
+            libraryError = error.localizedDescription
         }
     }
 
@@ -98,10 +123,10 @@ final class Editor {
         }
         do {
             template = try TemplateLibrary.read(at: selection)
-            queuePreview()
+            libraryError = nil
         } catch {
             template = nil
-            message = error.localizedDescription
+            libraryError = error.localizedDescription
         }
     }
 
@@ -109,54 +134,71 @@ final class Editor {
         if let encoded = try? JSONEncoder().encode(parameters) {
             UserDefaults.standard.set(encoded, forKey: "parameters")
         }
-        queuePreview()
+        guard !finishing, discardToken == nil, previewTemplate != nil,
+              status?.targetSelected == true || (busy && snapshot == nil) else { return }
+        queuePreview(immediate: false)
     }
 
-    func cancel() { finish("cancel") }
-    func commit() { finish("commit") }
+    func preview() {
+        guard canPreview, let selection, let template else { return }
+        previewTemplate = (selection, template)
+        queuePreview(immediate: true)
+    }
 
-    private func queuePreview() {
-        guard !finishing, template != nil, let status, status.selected else { return }
-        if status.token != nil && snapshot == nil && !busy {
-            message = "Commit or cancel the previous edit before starting a new preview."
-            return
-        }
-        if status.token != nil && !status.targetSelected {
-            message = "Select the original Launcher clip to continue editing."
-            return
-        }
+    func cancel() {
+        guard canCancel else { return }
+        finish("cancel")
+    }
+
+    func commit() {
+        guard canCommit else { return }
+        finish("commit")
+    }
+
+    private func queuePreview(immediate: Bool) {
         queuedPreview = true
         guard !busy else { return }
         busy = true
-        Task { await sendPreviews() }
+        Task { await sendPreviews(immediate: immediate) }
     }
 
-    private func sendPreviews() async {
-        defer { busy = false }
+    private func sendPreviews(immediate: Bool) async {
+        defer {
+            busy = false
+            cancelAfterSwitch()
+        }
+        var debounce = !immediate
         while queuedPreview {
-            try? await Task.sleep(for: .milliseconds(180))
+            if debounce { try? await Task.sleep(for: .milliseconds(180)) }
+            debounce = true
+            guard queuedPreview else { return }
             queuedPreview = false
-            guard let template else { return }
-            let parameters = parameters
+            guard let template = previewTemplate?.template else { return }
             do {
-                _ = try GrooveModel(template: template, parameters: parameters, loopStart: 0)
                 if snapshot == nil {
+                    _ = try GrooveModel(template: template, parameters: parameters, loopStart: 0)
                     let started: Bridge.Snapshot = try await bridge.request("begin")
                     snapshot = started
                     random = started.notes.map { _ in (Double.random(in: -1...1), Double.random(in: -1...1)) }
                 }
-                guard let snapshot else { return }
+                guard discardToken == nil, status?.targetSelected == true, let snapshot else { return }
                 let model = try GrooveModel(template: template, parameters: parameters, loopStart: snapshot.loopStart)
                 let result = zip(snapshot.notes, random).map { note, draws in
                     let edited = model.apply(to: GrooveNote(start: note.start, velocity: note.velocity), random: draws)
                     return Bridge.Edit(start: edited.start, velocity: edited.velocity)
                 }
                 let _: Bridge.Status = try await bridge.request("preview", token: snapshot.token, notes: result)
-                message = nil
+                editError = nil
             } catch {
-                message = error.localizedDescription
+                if snapshot == nil && status?.token == nil { previewTemplate = nil }
+                editError = error.localizedDescription
             }
         }
+    }
+
+    private func cancelAfterSwitch() {
+        guard let discardToken, status?.token == discardToken, !busy else { return }
+        finish("cancel")
     }
 
     private func finish(_ action: String) {
@@ -168,16 +210,16 @@ final class Editor {
             defer {
                 busy = false
                 finishing = false
+                if action == "commit" { cancelAfterSwitch() }
             }
             do {
                 let _: Bridge.Status = try await bridge.request(action, token: token)
                 snapshot = nil
                 random = []
-                selection = nil
-                template = nil
-                message = nil
+                previewTemplate = nil
+                editError = nil
             } catch {
-                message = error.localizedDescription
+                editError = error.localizedDescription
             }
         }
     }

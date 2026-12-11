@@ -9,8 +9,10 @@ struct GroovePoolApp: App {
     var body: some Scene {
         Window("Groove Pool", id: "editor") {
             EditorView(editor: editor)
-                .frame(minWidth: 360, idealWidth: 390, minHeight: 470, idealHeight: 540)
+                .frame(minWidth: 360, minHeight: 470)
         }
+        .defaultSize(width: 480, height: 650)
+        .windowResizability(.contentMinSize)
         Settings {
             EditorSettings(editor: editor)
         }
@@ -20,6 +22,7 @@ struct GroovePoolApp: App {
 private struct EditorView: View {
     @Bindable var editor: Editor
     @State private var query = ""
+    @State private var libraryExpanded = false
     @State private var window: NSWindow?
 
     private var entries: [TemplateLibrary.Entry] {
@@ -44,39 +47,30 @@ private struct EditorView: View {
             HStack {
                 TextField("Search templates", text: $query)
                 Button("Reload", action: editor.reloadLibrary)
+                if !editor.libraryDirectory.isEmpty {
+                    Button(libraryExpanded ? "Collapse Library" : "Expand Library") {
+                        libraryExpanded.toggle()
+                    }
+                }
             }
             if editor.libraryDirectory.isEmpty {
                 ContentUnavailableView("Choose a groove folder", systemImage: "folder", description: Text("Open Settings to choose a folder of MIDI templates."))
                     .frame(minHeight: 115, maxHeight: .infinity)
             } else {
-                List(selection: $editor.selection) {
-                    OutlineGroup(entries, children: \.children) { entry in
-                        if entry.children == nil {
-                            Label(entry.name, systemImage: "music.note").tag(entry.url)
-                        } else {
-                            Label(entry.name, systemImage: "folder")
-                        }
-                    }
+                List(entries, children: \.children, selection: $editor.selection) { entry in
+                    let isFolder = entry.children != nil
+                    Label(entry.name, systemImage: isFolder ? "folder" : "music.note")
+                        .selectionDisabled(isFolder)
                 }
                 .listStyle(.bordered)
-                .frame(minHeight: 115)
+                .frame(minHeight: 115, maxHeight: .infinity)
             }
             Divider()
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
-                GridRow {
-                    Text("Base")
-                    Picker("Base", selection: $editor.parameters.base) {
-                        ForEach(Base.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden()
-                    .gridCellColumns(2)
-                    .gridCellAnchor(.leading)
-                }
-                parameter("Quantize", $editor.parameters.quantize)
-                parameter("Timing", $editor.parameters.timing)
-                parameter("Random", $editor.parameters.random)
-                parameter("Velocity", $editor.parameters.velocity, range: -100...100)
-                parameter("Amount", $editor.parameters.amount, range: 0...130)
+            if !libraryExpanded {
+                parameterControls
+            }
+            if let previewLabel = editor.previewLabel {
+                Text(previewLabel).font(.caption).foregroundStyle(.secondary)
             }
             if let message = editor.message {
                 Text(message).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -85,6 +79,7 @@ private struct EditorView: View {
                 Button("Cancel", action: editor.cancel).disabled(!editor.canCancel)
                 Spacer()
                 if editor.busy { ProgressView().controlSize(.small) }
+                Button("Preview", action: editor.preview).disabled(!editor.canPreview)
                 Button("Commit", action: editor.commit).disabled(!editor.canCommit)
                     .buttonStyle(.borderedProminent)
             }
@@ -96,6 +91,25 @@ private struct EditorView: View {
         .onChange(of: editor.parameters) { editor.parametersChanged() }
         .onAppear(perform: editor.watchBitwig)
         .onDisappear(perform: editor.disconnect)
+    }
+
+    private var parameterControls: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+            GridRow {
+                Text("Base")
+                Picker("Base", selection: $editor.parameters.base) {
+                    ForEach(Base.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .gridCellColumns(2)
+                .gridCellAnchor(.leading)
+            }
+            parameter("Quantize", $editor.parameters.quantize)
+            parameter("Timing", $editor.parameters.timing)
+            parameter("Random", $editor.parameters.random)
+            parameter("Velocity", $editor.parameters.velocity, range: -100...100)
+            parameter("Amount", $editor.parameters.amount, range: 0...130)
+        }
     }
 
     private func parameter(_ title: String, _ value: Binding<Double>, range: ClosedRange<Double> = 0...100) -> some View {

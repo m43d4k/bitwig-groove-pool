@@ -92,6 +92,7 @@ final class LauncherEditing {
                 }
                 case "commit" -> {
                     checkSession(request.token());
+                    checkTarget(false);
                     release();
                     reply.complete(status());
                 }
@@ -118,7 +119,7 @@ final class LauncherEditing {
 
     private void begin(CompletableFuture<Object> reply) {
         if (original != null) {
-            checkTarget();
+            checkTarget(false);
             reply.complete(original);
             return;
         }
@@ -136,7 +137,7 @@ final class LauncherEditing {
         target.scrollToStep(0);
         viewStart = 0;
         later(reply, () -> {
-            checkTarget();
+            checkTarget(false);
             double loopStart = target.getLoopStart().get();
             double loopLength = target.getLoopLength().get();
             double playStop = target.getPlayStop().get();
@@ -152,7 +153,7 @@ final class LauncherEditing {
 
     private void readPages(int lastStep, ArrayList<Note> all, String name, double loopStart, double loopLength,
                            double playStop, CompletableFuture<Object> reply) {
-        checkTarget();
+        checkTarget(false);
         double offset = viewStart / (double) TICKS_PER_BEAT;
         for (Cell cell : notesInPage) {
             var step = target.getStep(cell.channel(), cell.tick(), cell.pitch());
@@ -185,7 +186,7 @@ final class LauncherEditing {
     }
 
     private void apply(List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
-        checkTarget();
+        checkTarget(cancel);
         if (pending.isEmpty()) {
             applyConfirmed(desired, cancel, reply);
         } else {
@@ -194,7 +195,7 @@ final class LauncherEditing {
     }
 
     private void applyConfirmed(List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
-        checkTarget();
+        checkTarget(cancel);
         if (desired == null || desired.size() != current.size()) {
             throw new IllegalArgumentException("The edit does not match the notes in this session.");
         }
@@ -261,7 +262,7 @@ final class LauncherEditing {
         int windowStart = fits(first, viewStart) ? viewStart : windowStart(first);
         int end = batchEnd(changes, index, windowStart);
         showWindow(windowStart, reply, () -> {
-            checkTarget();
+            checkTarget(cancel);
             List<Change> batch = changes.subList(index, end);
             for (Change change : batch) {
                 if (change.moves() && isNote(step(change.to()))) {
@@ -272,7 +273,7 @@ final class LauncherEditing {
                 }
             }
             for (Change change : batch) {
-                checkTarget();
+                checkTarget(cancel);
                 issue(change);
             }
             later(reply, () -> reconcile(false, READBACK_ATTEMPTS, reply, () -> writeNext(changes, end, cancel, reply)));
@@ -354,7 +355,7 @@ final class LauncherEditing {
     }
 
     private void showWindow(int wanted, CompletableFuture<Object> reply, Runnable inspect) {
-        checkTarget();
+        checkPinned();
         if (viewStart == wanted) {
             inspect.run();
             return;
@@ -385,10 +386,10 @@ final class LauncherEditing {
                 && sameVelocity(step.velocity() * 127, note.velocity());
     }
 
-    private void checkTarget() {
+    private void checkTarget(boolean restoring) {
         checkPinned();
-        if (!sameSlot.get() || !selectedSlot.get()) {
-            throw new IllegalStateException("Select the original Launcher clip before changing or restoring it.");
+        if (!restoring && (!sameSlot.get() || !selectedSlot.get())) {
+            throw new IllegalStateException("The original Launcher clip is no longer selected.");
         }
     }
 

@@ -27,13 +27,16 @@ import com.bitwig.extension.controller.api.StringValue;
 final class LauncherEditingTest {
     public static void main(String[] args) {
         List<String> tests = args.length == 0
-                ? List.of("velocity", "move", "cancel", "partial", "delayed", "unknown", "batching", "dependency", "windows")
+                ? List.of("velocity", "move", "cancel", "switch", "unpinned", "partial", "delayed", "unknown", "batching",
+                        "dependency", "windows")
                 : List.of(args);
         for (String name : tests) {
             switch (name) {
                 case "velocity" -> restoresAfterFailedRead(false);
                 case "move" -> restoresAfterFailedRead(true);
                 case "cancel" -> retriesAnUnconfirmedCancel();
+                case "switch" -> restoresAcrossWindowsAfterSwitch();
+                case "unpinned" -> refusesToRestoreAnUnpinnedClip();
                 case "partial" -> restoresAfterPartialBatch();
                 case "delayed" -> waitsForDelayedWrites();
                 case "unknown" -> doesNotOverwriteAnUnexpectedNote();
@@ -52,9 +55,6 @@ final class LauncherEditingTest {
         fixture.failNextReadback = true;
         expectFailure(() -> fixture.preview(token, List.of(edit(move ? 28 : 20, 70))), "Injected readback failure");
         fixture.originalSlotSelected = false;
-        expectFailure(() -> fixture.request("cancel", token, null),
-                "Select the original Launcher clip before changing or restoring it.");
-        fixture.originalSlotSelected = true;
         fixture.request("cancel", token, null);
         fixture.checkNotes(Map.of(new Cell(20, 60, 0), 96.0));
     }
@@ -146,6 +146,36 @@ final class LauncherEditingTest {
         fixture.checkNotes(originals);
     }
 
+    private static void restoresAcrossWindowsAfterSwitch() {
+        var originals = Map.of(new Cell(20, 60, 0), 96.0, new Cell(4088, 60, 0), 90.0, new Cell(4120, 61, 0), 75.0);
+        var previews = List.of(edit(30, 105), edit(4098, 91), edit(4130, 72));
+        var fixture = new Fixture(originals);
+        String token = fixture.begin().token();
+        fixture.preview(token, previews);
+
+        fixture.originalSlotSelected = false;
+        expectFailure(() -> fixture.preview(token, previews), "The original Launcher clip is no longer selected.");
+        expectFailure(() -> fixture.request("commit", token, null), "The original Launcher clip is no longer selected.");
+        var restored = (LauncherEditing.Status) fixture.request("cancel", token, null);
+        fixture.checkNotes(originals);
+        check(restored.selected() && restored.token() == null, "The next selected clip must be available after restoration");
+    }
+
+    private static void refusesToRestoreAnUnpinnedClip() {
+        var cell = new Cell(20, 60, 0);
+        var fixture = new Fixture(Map.of(cell, 96.0));
+        String token = fixture.begin().token();
+        fixture.preview(token, List.of(edit(20, 70)));
+
+        fixture.originalSlotSelected = false;
+        fixture.pinned = false;
+        expectFailure(() -> fixture.request("cancel", token, null),
+                "Bitwig no longer has the original Launcher clip pinned.");
+        fixture.checkNotes(Map.of(cell, 70.0));
+        var status = (LauncherEditing.Status) fixture.request("status", null, null);
+        check(token.equals(status.token()), "A failed restoration must leave the edit open");
+    }
+
     private static LauncherEditing.Edit edit(int tick, double velocity) {
         return new LauncherEditing.Edit(tick / 960.0, velocity);
     }
@@ -190,7 +220,8 @@ final class LauncherEditingTest {
             notes = new HashMap<>(originals);
             double clipLength = originals.keySet().stream().anyMatch(cell -> cell.tick() >= GRID_WIDTH) ? 8 : 4;
             var slot = proxy(ClipLauncherSlot.class, (method, args) -> switch (method.getName()) {
-                case "isSelected", "createEqualsValue" -> proxy(SettableBooleanValue.class,
+                case "isSelected" -> booleanValue(true);
+                case "createEqualsValue" -> proxy(SettableBooleanValue.class,
                         (valueMethod, ignored) -> valueMethod.getName().equals("get") ? originalSlotSelected : null);
                 case "name" -> proxy(StringValue.class, (nameMethod, ignored) ->
                         nameMethod.getName().equals("get") ? "Fixture" : null);

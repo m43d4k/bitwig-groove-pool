@@ -38,4 +38,44 @@ final class GrooveCoreTests: XCTestCase {
         XCTAssertEqual(template.notes, [GrooveNote(start: 0, velocity: 96)])
         XCTAssertEqual(template.loopEnd, 4)
     }
+
+    func testLibraryListsAndReadsAGRTemplatesInSubfolders() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Swing")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let xml = """
+        <Ableton><Groove><Clip><Value><MidiClip>
+          <Loop><LoopStart Value="2"/><LoopEnd Value="6"/></Loop>
+          <Notes><KeyTracks><KeyTrack><Notes>
+            <MidiNoteEvent Time="2.375" Velocity="96.5" IsEnabled="true"/>
+            <MidiNoteEvent Time="3" Velocity="127" IsEnabled="false"/>
+          </Notes></KeyTrack></KeyTracks></Notes>
+        </MidiClip></Value></Clip></Groove></Ableton>
+        """
+        let compressed = try XCTUnwrap(Data(base64Encoded: """
+        H4sIAAAAAAAAA21QywqDMBD8FckHuFSpUoiBUqSUPi4V76mmEJomJUbBv68x8VHoJezMZnaGwfuHYEZJgo9aqY4RfBD8Q3BJ\
+        RTuAK6+5Iy5K+fduqDbB+CFDEQLH5rKeuMRy4AQ3ZVhD8Jn1habVazXOO+thx7xj0gQFf9uzYZxuUVAyoSpu+gztknDA\
+        pyaXdAhcZ8jollmff+p4rdxE6Y/wSUUzKsH7w5IIVjnn9dIB+FbAw6kymEr8AgxeZE1OAQAA
+        """))
+        let plainFile = folder.appendingPathComponent("Plain.agr")
+        let compressedFile = folder.appendingPathComponent("Compressed.AGR")
+        try Data(xml.utf8).write(to: plainFile)
+        try compressed.write(to: compressedFile)
+
+        let entries = try TemplateLibrary.entries(in: root)
+        XCTAssertEqual(entries.map(\.name), ["Swing"])
+        let files = try XCTUnwrap(entries.first?.children)
+        XCTAssertEqual(files.map { $0.url.lastPathComponent }, ["Compressed.AGR", "Plain.agr"])
+        for file in files {
+            let template = try TemplateLibrary.read(at: file.url)
+            XCTAssertEqual(template.loopStart, 2)
+            XCTAssertEqual(template.loopEnd, 6)
+            XCTAssertEqual(template.notes, [GrooveNote(start: 2.375, velocity: 96.5)])
+        }
+
+        try compressed.dropLast(8).write(to: compressedFile)
+        XCTAssertThrowsError(try TemplateLibrary.read(at: compressedFile))
+    }
 }

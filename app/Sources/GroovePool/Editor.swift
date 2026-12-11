@@ -97,7 +97,7 @@ final class Editor {
             return
         }
         do {
-            template = try MIDITemplate.read(Data(contentsOf: selection))
+            template = try TemplateLibrary.read(at: selection)
             queuePreview()
         } catch {
             template = nil

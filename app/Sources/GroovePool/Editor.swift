@@ -5,6 +5,18 @@ import Observation
 
 @MainActor @Observable
 final class Editor {
+    private struct EditSession {
+        let snapshot: Bridge.Snapshot
+        let random: [(Double, Double)]
+
+        init(snapshot: Bridge.Snapshot) {
+            self.snapshot = snapshot
+            random = snapshot.notes.map { _ in
+                (Double.random(in: -1...1), Double.random(in: -1...1))
+            }
+        }
+    }
+
     var selection: URL?
     var parameters = GrooveParameters()
     var alwaysOnTop = false {
@@ -17,10 +29,9 @@ final class Editor {
     private var editError: String?
     private let bridge = Bridge()
     private var status: Bridge.Status?
-    private var snapshot: Bridge.Snapshot?
+    private var session: EditSession?
     private var template: GrooveTemplate?
     private var previewTemplate: (url: URL, template: GrooveTemplate)?
-    private var random: [(Double, Double)] = []
     private var queuedPreview = false
     private var finishing = false
     private var discardToken: String?
@@ -40,19 +51,19 @@ final class Editor {
     var connectionLabel: String { connected ? "Bitwig connected" : "Bitwig disconnected" }
     var message: String? { libraryError ?? editError }
     var clipLabel: String {
-        if let snapshot { return Self.clipLabel(snapshot.name) }
+        if let session { return Self.clipLabel(session.snapshot.name) }
         if let status, status.selected { return Self.clipLabel(status.name) }
         return "Select a Launcher MIDI clip"
     }
 
     var previewLabel: String? {
-        guard snapshot != nil, let previewTemplate, previewTemplate.url != selection else { return nil }
+        guard session != nil, let previewTemplate, previewTemplate.url != selection else { return nil }
         return "Previewing: \(previewTemplate.url.deletingPathExtension().lastPathComponent)"
     }
 
     var canPreview: Bool {
         guard !busy, template != nil, let status, status.selected else { return false }
-        return status.token == nil || (canCommit && snapshot?.token == status.token)
+        return status.token == nil || (canCommit && session?.snapshot.token == status.token)
     }
 
     var canCancel: Bool { !busy && status?.token != nil }
@@ -77,10 +88,9 @@ final class Editor {
         let wasDisconnected = status == nil
         status = updated
         guard let updated else { return }
-        if let snapshot, updated.token != snapshot.token {
-            self.snapshot = nil
+        if let session, updated.token != session.snapshot.token {
+            self.session = nil
             previewTemplate = nil
-            random = []
         }
         if updated.token != discardToken { discardToken = nil }
         if let token = updated.token, !updated.targetSelected, discardToken == nil {
@@ -135,7 +145,7 @@ final class Editor {
             UserDefaults.standard.set(encoded, forKey: "parameters")
         }
         guard !finishing, discardToken == nil, previewTemplate != nil,
-              status?.targetSelected == true || (busy && snapshot == nil) else { return }
+              status?.targetSelected == true || (busy && session == nil) else { return }
         queuePreview(immediate: false)
     }
 
@@ -175,22 +185,22 @@ final class Editor {
             queuedPreview = false
             guard let template = previewTemplate?.template else { return }
             do {
-                if snapshot == nil {
+                if session == nil {
                     _ = try GrooveModel(template: template, parameters: parameters, loopStart: 0)
-                    let started: Bridge.Snapshot = try await bridge.request("begin")
-                    snapshot = started
-                    random = started.notes.map { _ in (Double.random(in: -1...1), Double.random(in: -1...1)) }
+                    let snapshot: Bridge.Snapshot = try await bridge.request("begin")
+                    session = EditSession(snapshot: snapshot)
                 }
-                guard discardToken == nil, status?.targetSelected == true, let snapshot else { return }
+                guard discardToken == nil, status?.targetSelected == true, let session else { return }
+                let snapshot = session.snapshot
                 let model = try GrooveModel(template: template, parameters: parameters, loopStart: snapshot.loopStart)
-                let result = zip(snapshot.notes, random).map { note, draws in
+                let result = zip(snapshot.notes, session.random).map { note, draws in
                     let edited = model.apply(to: GrooveNote(start: note.start, velocity: note.velocity), random: draws)
                     return Bridge.Edit(start: edited.start, velocity: edited.velocity)
                 }
                 let _: Bridge.Status = try await bridge.request("preview", token: snapshot.token, notes: result)
                 editError = nil
             } catch {
-                if snapshot == nil && status?.token == nil { previewTemplate = nil }
+                if session == nil && status?.token == nil { previewTemplate = nil }
                 editError = error.localizedDescription
             }
         }
@@ -214,8 +224,7 @@ final class Editor {
             }
             do {
                 let _: Bridge.Status = try await bridge.request(action, token: token)
-                snapshot = nil
-                random = []
+                session = nil
                 previewTemplate = nil
                 editError = nil
             } catch {

@@ -120,9 +120,28 @@ final class Editor {
         do {
             entries = try TemplateLibrary.entries(in: URL(fileURLWithPath: libraryDirectory, isDirectory: true))
             libraryError = nil
+            if let selection {
+                if containsTemplate(selection, in: entries) {
+                    selectTemplate()
+                } else {
+                    self.selection = nil
+                    template = nil
+                }
+            }
         } catch {
             entries = []
+            selection = nil
+            template = nil
             libraryError = error.localizedDescription
+        }
+    }
+
+    private func containsTemplate(_ url: URL, in entries: [TemplateLibrary.Entry]) -> Bool {
+        entries.contains { entry in
+            if let children = entry.children {
+                return containsTemplate(url, in: children)
+            }
+            return entry.url == url
         }
     }
 

@@ -9,9 +9,9 @@ struct GroovePoolApp: App {
     var body: some Scene {
         Window("Groove Pool", id: "editor") {
             EditorView(editor: editor)
-                .frame(minWidth: 360, minHeight: 470)
+                .frame(minWidth: 360, minHeight: 650)
         }
-        .defaultSize(width: 480, height: 650)
+        .defaultSize(width: 480, height: 750)
         .windowResizability(.contentMinSize)
         Settings {
             EditorSettings(editor: editor)
@@ -59,11 +59,19 @@ private struct EditorView: View {
             } else {
                 List(entries, children: \.children, selection: $editor.selection) { entry in
                     let isFolder = entry.children != nil
-                    Label(entry.name, systemImage: isFolder ? "folder" : "music.note")
-                        .selectionDisabled(isFolder)
+                    HStack {
+                        Label(entry.name, systemImage: isFolder ? "folder" : "music.note")
+                            .lineLimit(1)
+                        if !isFolder {
+                            Spacer(minLength: 4)
+                            favoriteButton(for: entry)
+                        }
+                    }
+                    .selectionDisabled(isFolder)
                 }
                 .listStyle(.bordered)
                 .frame(minHeight: 115, maxHeight: .infinity)
+                favoritesSection
             }
             Divider()
             if !libraryExpanded {
@@ -87,10 +95,54 @@ private struct EditorView: View {
         .padding()
         .background(WindowAccessor { window = $0; updateWindow() })
         .onChange(of: editor.alwaysOnTop) { updateWindow() }
-        .onChange(of: editor.selection) { editor.selectTemplate() }
         .onChange(of: editor.parameters) { editor.parametersChanged() }
         .onAppear(perform: editor.watchBitwig)
         .onDisappear(perform: editor.disconnect)
+    }
+
+    private var favoritesSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Favorites").font(.headline)
+            if editor.favorites.isEmpty {
+                Text("Star a groove in the library to add it here.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                List(editor.favorites, selection: $editor.selection) { entry in
+                    HStack {
+                        Label(entry.name, systemImage: "music.note")
+                            .lineLimit(1)
+                            .help(entry.url.path)
+                        Spacer(minLength: 4)
+                        Button {
+                            editor.preview(entry.url)
+                        } label: {
+                            Image(systemName: "play.fill")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!editor.canPreviewClip)
+                        .help("Preview \(entry.name)")
+                        .accessibilityLabel("Preview \(entry.name)")
+                        favoriteButton(for: entry)
+                    }
+                }
+                .listStyle(.bordered)
+                .frame(minHeight: 176, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func favoriteButton(for entry: TemplateLibrary.Entry) -> some View {
+        let isFavorite = editor.isFavorite(entry)
+        let action = isFavorite ? "Remove from Favorites" : "Add to Favorites"
+        return Button {
+            editor.toggleFavorite(entry)
+        } label: {
+            Image(systemName: isFavorite ? "star.fill" : "star")
+        }
+        .buttonStyle(.borderless)
+        .help(action)
+        .accessibilityLabel("\(action): \(entry.name)")
     }
 
     private var parameterControls: some View {

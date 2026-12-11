@@ -17,14 +17,20 @@ final class Editor {
         }
     }
 
-    var selection: URL?
+    var selection: URL? {
+        didSet {
+            if selection != oldValue { selectTemplate() }
+        }
+    }
     var parameters = GrooveParameters()
     var alwaysOnTop = false {
         didSet { UserDefaults.standard.set(alwaysOnTop, forKey: "alwaysOnTop") }
     }
     private(set) var libraryDirectory = ""
     private(set) var entries: [TemplateLibrary.Entry] = []
+    private(set) var favorites: [TemplateLibrary.Entry] = []
     private(set) var busy = false
+    private var favoritePaths: Set<String> = []
     private var libraryError: String?
     private var editError: String?
     private let bridge = Bridge()
@@ -40,6 +46,7 @@ final class Editor {
         let defaults = UserDefaults.standard
         alwaysOnTop = defaults.bool(forKey: "alwaysOnTop")
         libraryDirectory = defaults.string(forKey: "libraryDirectory") ?? ""
+        favoritePaths = Set(defaults.stringArray(forKey: "favoritePaths") ?? [])
         if let data = defaults.data(forKey: "parameters"),
            let saved = try? JSONDecoder().decode(GrooveParameters.self, from: data) {
             parameters = saved
@@ -61,8 +68,10 @@ final class Editor {
         return "Previewing: \(previewTemplate.url.deletingPathExtension().lastPathComponent)"
     }
 
-    var canPreview: Bool {
-        guard !busy, template != nil, let status, status.selected else { return false }
+    var canPreview: Bool { canPreviewClip && template != nil }
+
+    var canPreviewClip: Bool {
+        guard !busy, let status, status.selected else { return false }
         return status.token == nil || (canCommit && session?.snapshot.token == status.token)
     }
 
@@ -111,7 +120,6 @@ final class Editor {
         libraryDirectory = url.path
         UserDefaults.standard.set(libraryDirectory, forKey: "libraryDirectory")
         selection = nil
-        template = nil
         reloadLibrary()
     }
 
@@ -125,15 +133,14 @@ final class Editor {
                     selectTemplate()
                 } else {
                     self.selection = nil
-                    template = nil
                 }
             }
         } catch {
             entries = []
             selection = nil
-            template = nil
             libraryError = error.localizedDescription
         }
+        refreshFavorites()
     }
 
     private func containsTemplate(_ url: URL, in entries: [TemplateLibrary.Entry]) -> Bool {
@@ -145,7 +152,29 @@ final class Editor {
         }
     }
 
-    func selectTemplate() {
+    func isFavorite(_ entry: TemplateLibrary.Entry) -> Bool {
+        favoritePaths.contains(entry.url.path)
+    }
+
+    func toggleFavorite(_ entry: TemplateLibrary.Entry) {
+        let path = entry.url.path
+        if !favoritePaths.insert(path).inserted { favoritePaths.remove(path) }
+        UserDefaults.standard.set(favoritePaths.sorted(), forKey: "favoritePaths")
+        refreshFavorites()
+    }
+
+    private func refreshFavorites() {
+        func collect(from entries: [TemplateLibrary.Entry]) -> [TemplateLibrary.Entry] {
+            entries.flatMap { entry in
+                if let children = entry.children { return collect(from: children) }
+                return isFavorite(entry) ? [entry] : []
+            }
+        }
+
+        favorites = favoritePaths.isEmpty ? [] : collect(from: entries)
+    }
+
+    private func selectTemplate() {
         guard let selection else {
             template = nil
             return
@@ -172,6 +201,12 @@ final class Editor {
         guard canPreview, let selection, let template else { return }
         previewTemplate = (selection, template)
         queuePreview(immediate: true)
+    }
+
+    func preview(_ url: URL) {
+        guard canPreviewClip else { return }
+        selection = url
+        preview()
     }
 
     func cancel() {

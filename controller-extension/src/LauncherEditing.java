@@ -31,7 +31,7 @@ final class LauncherEditing {
     record Edit(double start, double velocity) {}
     record Note(double start, double length, int pitch, int channel, double velocity) {}
     record Snapshot(String token, String name, double loopStart, double loopLength, double length, List<Note> notes) {}
-    record Status(boolean selected, String name, String token, boolean targetSelected) {}
+    record Status(boolean selected, String name, String token, boolean targetSelected, boolean targetPinned) {}
     private record Cell(int tick, int pitch, int channel) {}
     private record Voice(int pitch, int channel) {}
     private enum WriteKind { MOVE, DURATION, VELOCITY }
@@ -106,6 +106,14 @@ final class LauncherEditing {
                     release();
                     reply.complete(status());
                 }
+                case "abandon" -> {
+                    checkSession(request.token());
+                    if (hasPinnedTarget()) {
+                        throw new IllegalStateException("The original Launcher clip is still pinned. Use Cancel to restore it.");
+                    }
+                    release();
+                    reply.complete(status());
+                }
                 default -> throw new IllegalArgumentException("Unknown edit request.");
             }
         });
@@ -123,8 +131,9 @@ final class LauncherEditing {
 
     Status status() {
         boolean available = selected.exists().get() && selectedSlot.get();
+        boolean pinned = hasPinnedTarget();
         return new Status(available, available ? selectedName.get() : "", original == null ? null : original.token(),
-                available && target.exists().get() && target.isPinned().get() && sameSlot.get());
+                available && pinned && sameSlot.get(), pinned);
     }
 
     private void begin(CompletableFuture<Object> reply) {
@@ -494,9 +503,13 @@ final class LauncherEditing {
     }
 
     private void checkPinned() {
-        if (!target.exists().get() || !target.isPinned().get()) {
+        if (!hasPinnedTarget()) {
             throw new IllegalStateException("Bitwig no longer has the original Launcher clip pinned.");
         }
+    }
+
+    private boolean hasPinnedTarget() {
+        return target.exists().get() && target.isPinned().get();
     }
 
     private void checkSession(String token) {

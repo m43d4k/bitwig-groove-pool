@@ -27,7 +27,7 @@ import com.bitwig.extension.controller.api.StringValue;
 final class LauncherEditingTest {
     public static void main(String[] args) {
         List<String> tests = args.length == 0
-                ? List.of("velocity", "move", "fine-timing", "overlap", "cancel", "switch", "unpinned", "partial",
+                ? List.of("velocity", "move", "fine-timing", "overlap", "cancel", "switch", "unpinned", "abandon", "partial",
                         "delayed", "unknown", "batching", "dependency", "windows")
                 : List.of(args);
         for (String name : tests) {
@@ -39,6 +39,7 @@ final class LauncherEditingTest {
                 case "cancel" -> retriesAnUnconfirmedCancel();
                 case "switch" -> restoresAcrossWindowsAfterSwitch();
                 case "unpinned" -> refusesToRestoreAnUnpinnedClip();
+                case "abandon" -> endsAnUnpinnedEditWithoutWriting();
                 case "partial" -> restoresAfterPartialBatch();
                 case "delayed" -> waitsForDelayedWrites();
                 case "unknown" -> doesNotOverwriteAnUnexpectedNote();
@@ -206,6 +207,8 @@ final class LauncherEditingTest {
         fixture.preview(token, previews);
 
         fixture.originalSlotSelected = false;
+        var switched = (LauncherEditing.Status) fixture.request("status", null, null);
+        check(!switched.targetSelected() && switched.targetPinned(), "Switching clips must preserve the original pin");
         expectFailure(() -> fixture.preview(token, previews), "The original Launcher clip is no longer selected.");
         expectFailure(() -> fixture.request("commit", token, null), "The original Launcher clip is no longer selected.");
         var restored = (LauncherEditing.Status) fixture.request("cancel", token, null);
@@ -225,7 +228,32 @@ final class LauncherEditingTest {
                 "Bitwig no longer has the original Launcher clip pinned.");
         fixture.checkNotes(Map.of(cell, 70.0));
         var status = (LauncherEditing.Status) fixture.request("status", null, null);
-        check(token.equals(status.token()), "A failed restoration must leave the edit open");
+        check(token.equals(status.token()) && !status.targetPinned(), "A failed restoration must report the lost pin and leave the edit open");
+    }
+
+    private static void endsAnUnpinnedEditWithoutWriting() {
+        var cell = new Cell(20, 60, 0);
+        var fixture = new Fixture(Map.of(cell, 96.0));
+        String token = fixture.begin().token();
+        fixture.preview(token, List.of(edit(20, 70)));
+        int writes = fixture.writeCount;
+
+        fixture.originalSlotSelected = false;
+        expectFailure(() -> fixture.request("abandon", token, null),
+                "The original Launcher clip is still pinned. Use Cancel to restore it.");
+        fixture.pinned = false;
+        expectFailure(() -> fixture.request("abandon", "wrong-token", null), "This edit session has ended.");
+        var ended = (LauncherEditing.Status) fixture.request("abandon", token, null);
+        check(ended.selected() && ended.token() == null, "The next selected clip must be available after ending the edit");
+        check(fixture.writeCount == writes, "Ending without restoring must not write any notes");
+        fixture.checkNotes(Map.of(cell, 70.0));
+
+        fixture.originalSlotSelected = true;
+        String nextToken = fixture.begin().token();
+        check(!token.equals(nextToken), "A new preview must get a new edit token");
+        fixture.preview(nextToken, List.of(edit(20, 85)));
+        fixture.request("cancel", nextToken, null);
+        fixture.checkNotes(Map.of(cell, 70.0));
     }
 
     private static LauncherEditing.Edit edit(int tick, double velocity) {

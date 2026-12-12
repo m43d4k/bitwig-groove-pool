@@ -40,6 +40,8 @@ sh controller-extension/build.sh
 
 Commitせずに別のクリップへ移動すると、元のクリップは自動的に復元される。
 
+編集中のクリップをBitwigが見失った場合は、**End Without Restoring** を押して確認すると、次のクリップをPreviewできる。すでにBitwigに反映されたノートの変更はそのまま残る。
+
 ## パラメーター
 
 | パラメーター | 説明 | 初期値 |

@@ -24,6 +24,7 @@ private struct EditorView: View {
     @State private var query = ""
     @State private var libraryExpanded = false
     @State private var window: NSWindow?
+    @State private var endEditToken: String?
 
     private var entries: [TemplateLibrary.Entry] {
         editor.entries.compactMap { $0.matching(query.trimmingCharacters(in: .whitespaces)) }
@@ -84,7 +85,14 @@ private struct EditorView: View {
                 Text(message).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button("Cancel", action: editor.cancel).disabled(!editor.canCancel)
+                if let token = editor.unpinnedEditToken {
+                    Button("End Without Restoring…", role: .destructive) {
+                        endEditToken = token
+                    }
+                    .disabled(editor.busy)
+                } else {
+                    Button("Cancel", action: editor.cancel).disabled(!editor.canCancel)
+                }
                 Spacer()
                 if editor.busy { ProgressView().controlSize(.small) }
                 Button("Preview", action: editor.preview).disabled(!editor.canPreview)
@@ -98,6 +106,17 @@ private struct EditorView: View {
         .onChange(of: editor.parameters) { editor.parametersChanged() }
         .onAppear(perform: editor.watchBitwig)
         .onDisappear(perform: editor.disconnect)
+        .alert("End Edit Without Restoring?", isPresented: Binding(
+            get: { endEditToken != nil },
+            set: { if !$0 { endEditToken = nil } }
+        ), presenting: endEditToken) { token in
+            Button("End Without Restoring", role: .destructive) {
+                editor.endWithoutRestoring(token: token)
+            }
+            Button("Keep Editing", role: .cancel) {}
+        } message: { _ in
+            Text("This discards the saved original notes. Changes already written to Bitwig will remain.")
+        }
     }
 
     private var favoritesSection: some View {

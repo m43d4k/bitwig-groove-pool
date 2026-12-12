@@ -56,7 +56,12 @@ final class Editor {
 
     var connected: Bool { status != nil }
     var connectionLabel: String { connected ? "Bitwig connected" : "Bitwig disconnected" }
-    var message: String? { libraryError ?? editError }
+    var message: String? {
+        if unpinnedEditToken != nil {
+            return editError ?? "Bitwig no longer has the original Launcher clip pinned."
+        }
+        return libraryError ?? editError
+    }
     var clipLabel: String {
         if let session { return Self.clipLabel(session.snapshot.name) }
         if let status, status.selected { return Self.clipLabel(status.name) }
@@ -75,7 +80,12 @@ final class Editor {
         return status.token == nil || (canCommit && session?.snapshot.token == status.token)
     }
 
-    var canCancel: Bool { !busy && status?.token != nil }
+    var unpinnedEditToken: String? {
+        guard let status, status.targetPinned == false else { return nil }
+        return status.token
+    }
+
+    var canCancel: Bool { !busy && status?.token != nil && unpinnedEditToken == nil }
     var canCommit: Bool { canCancel && status?.targetSelected == true && discardToken == nil }
 
     func watchBitwig() {
@@ -94,7 +104,7 @@ final class Editor {
     }
 
     private func receiveStatus(_ updated: Bridge.Status?) {
-        let wasDisconnected = status == nil
+        let previous = status
         status = updated
         guard let updated else { return }
         if let session, updated.token != session.snapshot.token {
@@ -106,7 +116,7 @@ final class Editor {
             discardToken = token
             queuedPreview = false
             cancelAfterSwitch()
-        } else if wasDisconnected {
+        } else if previous == nil || (previous?.targetPinned == false && updated.targetPinned == true) {
             cancelAfterSwitch()
         }
     }
@@ -219,6 +229,11 @@ final class Editor {
         finish("commit")
     }
 
+    func endWithoutRestoring(token: String) {
+        guard token == unpinnedEditToken else { return }
+        finish("abandon")
+    }
+
     private func queuePreview(immediate: Bool) {
         queuedPreview = true
         guard !busy else { return }
@@ -261,7 +276,7 @@ final class Editor {
     }
 
     private func cancelAfterSwitch() {
-        guard let discardToken, status?.token == discardToken, !busy else { return }
+        guard let discardToken, status?.token == discardToken, canCancel else { return }
         finish("cancel")
     }
 
@@ -274,7 +289,7 @@ final class Editor {
             defer {
                 busy = false
                 finishing = false
-                if action == "commit" { cancelAfterSwitch() }
+                if action != "cancel" { cancelAfterSwitch() }
             }
             do {
                 let _: Bridge.Status = try await bridge.request(action, token: token)

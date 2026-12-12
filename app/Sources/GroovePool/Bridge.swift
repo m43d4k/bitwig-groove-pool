@@ -9,6 +9,7 @@ final class Bridge {
         let name: String
         let token: String?
         let targetSelected: Bool
+        let targetPinned: Bool?
     }
 
     struct Snapshot: Decodable {

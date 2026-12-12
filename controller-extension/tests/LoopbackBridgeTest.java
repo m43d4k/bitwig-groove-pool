@@ -26,7 +26,7 @@ final class LoopbackBridgeTest {
                 var peer = bridge.peer();
                 var input = new DataInputStream(client.getInputStream());
                 var output = new DataOutputStream(client.getOutputStream());
-                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip A", null, false)));
+                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip A", null, false, false)));
                 client.setSoTimeout(1000);
                 check(read(input).getAsJsonObject("status").get("name").getAsString().equals("Clip A"), "Initial status missing");
                 client.setSoTimeout(650);
@@ -36,8 +36,11 @@ final class LoopbackBridgeTest {
                 } catch (SocketTimeoutException expected) {
                     check(wake.availablePermits() == 0, "Unexpected controller wake while idle");
                 }
-                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip B", null, false)));
-                check(read(input).getAsJsonObject("status").get("name").getAsString().equals("Clip B"), "Status push missing");
+                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip B", "A", false, true)));
+                var switched = read(input).getAsJsonObject("status");
+                check(switched.get("name").getAsString().equals("Clip B"), "Status push missing");
+                check(switched.get("targetPinned").getAsBoolean() && !switched.get("targetSelected").getAsBoolean(),
+                        "Status must distinguish the original pin from the current selection");
                 byte[] command = "{\"id\":1,\"action\":\"status\"}".getBytes(StandardCharsets.UTF_8);
                 output.writeInt(command.length);
                 output.write(command);
@@ -49,7 +52,7 @@ final class LoopbackBridgeTest {
             try (var client = new Socket("127.0.0.1", bridge.port())) {
                 inputArrived(wake);
                 var peer = bridge.peer();
-                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(false, "", null, false)));
+                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(false, "", null, false, false)));
                 client.setSoTimeout(1000);
                 check(!read(new DataInputStream(client.getInputStream())).getAsJsonObject("status")
                         .get("selected").getAsBoolean(), "Initial status after reconnect missing");

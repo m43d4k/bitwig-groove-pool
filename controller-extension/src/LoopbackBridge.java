@@ -22,8 +22,8 @@ final class LoopbackBridge implements AutoCloseable {
     static final int PORT = 49742;
     private static final int MAX_BYTES = 8 * 1024 * 1024;
 
-    record Command(long id, String action, String token, List<LauncherEditing.Edit> notes) {
-        LauncherEditing.Request request() { return new LauncherEditing.Request(action, token, notes); }
+    record Command(long id, String action, String token, String groove, List<LauncherEditing.Edit> notes) {
+        LauncherEditing.Request request() { return new LauncherEditing.Request(action, token, groove, notes); }
     }
 
     record Message(Long id, Object result, String error, LauncherEditing.Status status) {
@@ -41,7 +41,7 @@ final class LoopbackBridge implements AutoCloseable {
     private boolean announced;
 
     LoopbackBridge(int port, Path directory, Runnable onInput) throws IOException {
-        readyFile = directory.resolve("bridge-v1");
+        readyFile = directory.resolve("bridge-v2");
         this.onInput = onInput;
         try {
             server.setReuseAddress(true);

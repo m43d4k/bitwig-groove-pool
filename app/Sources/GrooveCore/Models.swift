@@ -11,14 +11,38 @@ public struct GrooveNote: Equatable, Sendable {
 }
 
 public struct GrooveTemplate: Sendable {
+    struct ParameterOverrides: Sendable {
+        var base: Base?
+        var quantize: Double?
+        var timing: Double?
+        var random: Double?
+        var velocity: Double?
+    }
+
     public let notes: [GrooveNote]
     public let loopStart: Double
     public let loopEnd: Double
+    private let overrides: ParameterOverrides
 
     public init(notes: [GrooveNote], loopStart: Double = 0, loopEnd: Double) {
+        self.init(notes: notes, loopStart: loopStart, loopEnd: loopEnd, overrides: ParameterOverrides())
+    }
+
+    init(notes: [GrooveNote], loopStart: Double, loopEnd: Double, overrides: ParameterOverrides) {
         self.notes = notes
         self.loopStart = loopStart
         self.loopEnd = loopEnd
+        self.overrides = overrides
+    }
+
+    public func parameters(using defaults: GrooveParameters) -> GrooveParameters {
+        var parameters = defaults
+        parameters.base = overrides.base ?? defaults.base
+        parameters.quantize = overrides.quantize ?? defaults.quantize
+        parameters.timing = overrides.timing ?? defaults.timing
+        parameters.random = overrides.random ?? defaults.random
+        parameters.velocity = overrides.velocity ?? defaults.velocity
+        return parameters
     }
 }
 

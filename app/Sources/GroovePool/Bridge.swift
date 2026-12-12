@@ -7,9 +7,6 @@ final class Bridge {
     struct Status: Decodable {
         let selected: Bool
         let name: String
-        let token: String?
-        let targetSelected: Bool
-        let targetPinned: Bool?
     }
 
     struct Snapshot: Decodable {
@@ -28,6 +25,7 @@ final class Bridge {
         let id: UInt64
         let action: String
         let token: String?
+        let groove: String?
         let notes: [Edit]?
     }
 
@@ -58,7 +56,7 @@ final class Bridge {
     private static let maxFrame = 8 * 1024 * 1024
     private static let directory = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         .appendingPathComponent("Library/Caches/local.bitwig.groovepool", isDirectory: true)
-    private static let marker = directory.appendingPathComponent("bridge-v1")
+    private static let marker = directory.appendingPathComponent("bridge-v2")
 
     private var watcher: DispatchSourceFileSystemObject?
     private var generation: String?
@@ -121,13 +119,14 @@ final class Bridge {
         link.start(queue: .main)
     }
 
-    func request<Value: Decodable>(_ action: String, token: String? = nil, notes: [Edit]? = nil) async throws -> Value {
+    func request<Value: Decodable>(_ action: String, token: String? = nil, groove: String? = nil,
+                                   notes: [Edit]? = nil) async throws -> Value {
         guard let connection, status != nil else {
             throw Failure(errorDescription: "Bitwig is disconnected.")
         }
         nextID += 1
         let id = nextID
-        let payload = try JSONEncoder().encode(Request(id: id, action: action, token: token, notes: notes))
+        let payload = try JSONEncoder().encode(Request(id: id, action: action, token: token, groove: groove, notes: notes))
         guard payload.count <= Self.maxFrame else {
             throw Failure(errorDescription: "The edit request is too large.")
         }

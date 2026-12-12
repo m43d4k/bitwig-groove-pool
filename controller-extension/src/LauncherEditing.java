@@ -9,12 +9,17 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import com.bitwig.extension.callback.BooleanValueChangedCallback;
 import com.bitwig.extension.callback.StringValueChangedCallback;
 import com.bitwig.extension.controller.api.BooleanValue;
 import com.bitwig.extension.controller.api.Clip;
+import com.bitwig.extension.controller.api.ClipLauncherSlot;
+import com.bitwig.extension.controller.api.ClipLauncherSlotBank;
 import com.bitwig.extension.controller.api.ControllerHost;
+import com.bitwig.extension.controller.api.CursorTrack;
+import com.bitwig.extension.controller.api.IntegerValue;
 import com.bitwig.extension.controller.api.NoteStep;
 import com.bitwig.extension.controller.api.PinnableCursorClip;
 import com.bitwig.extension.controller.api.StringValue;
@@ -24,16 +29,22 @@ final class LauncherEditing {
     private static final int PAGE_SIZE = 40_960; // Keep the previous cursor span in beats.
     private static final int SETTLE = 70;
     private static final int READBACK_ATTEMPTS = 3;
+    private static final int SLOT_PAGE_SIZE = 8;
+    private static final int PREPARE_TIMEOUT = 15_000;
     private static final double DURATION_EPSILON = 0.000001;
     private static final double VELOCITY_EPSILON = 0.00001;
 
-    record Request(String action, String token, List<Edit> notes) {}
+    record Request(String action, String token, String groove, List<Edit> notes) {}
     record Edit(double start, double velocity) {}
     record Note(double start, double length, int pitch, int channel, double velocity) {}
     record Snapshot(String token, String name, double loopStart, double loopLength, double length, List<Note> notes) {}
-    record Status(boolean selected, String name, String token, boolean targetSelected, boolean targetPinned) {}
+    record Status(boolean selected, String name) {}
+    private record Slot(ClipLauncherSlot value, BooleanValue selected, BooleanValue targeted) {}
+    private record Destination(Slot slot, int scene, String name) {}
+    private record WritePlan(List<Change> timingWrites, List<Note> positions, List<Edit> edits) {}
     private record Cell(int tick, int pitch, int channel) {}
     private record Voice(int pitch, int channel) {}
+    private record NoteEnd(Cell cell, double end) {}
     private enum WriteKind { MOVE, DURATION, VELOCITY }
     private record Change(int index, Note before, Note after) {
         Cell from() { return cell(before.start(), before); }
@@ -46,34 +57,57 @@ final class LauncherEditing {
         int firstTick() { return Math.min(from().tick(), to().tick()); }
         int lastTick() { return Math.max(from().tick(), to().tick()); }
     }
-    private enum Readback { APPLIED, UNCHANGED, UNCONFIRMED }
-
     private final ControllerHost host;
     private final Clip selected;
     private final PinnableCursorClip target;
-    private final BooleanValue selectedSlot;
+    private final CursorTrack track;
+    private final ClipLauncherSlotBank slots;
+    private final List<Slot> slotPage;
+    private final ClipLauncherSlot selectedSlot;
+    private final ClipLauncherSlot targetSlot;
+    private final BooleanValue slotSelected;
     private final StringValue selectedName;
     private final BooleanValue sameSlot;
+    private final IntegerValue selectedScene;
     private final Set<Cell> notesInPage = new HashSet<>();
-    private final List<Change> pending = new ArrayList<>();
     private Snapshot original;
-    private ArrayList<Note> current;
+    private Destination destination;
+    private int sourceScene;
     private int viewStart;
 
     LauncherEditing(ControllerHost host) {
         this.host = host;
         selected = host.createLauncherCursorClip(1, 1);
-        var slot = selected.clipLauncherSlot();
-        selectedSlot = slot.isSelected();
-        selectedName = slot.name();
-        var track = host.createCursorTrack("groove-pool-track", "Groove Pool Track", 0, 8, true);
+        selectedSlot = selected.clipLauncherSlot();
+        slotSelected = selectedSlot.isSelected();
+        selectedName = selectedSlot.name();
+        selectedScene = selectedSlot.sceneIndex();
+        track = host.createCursorTrack("groove-pool-track", "Groove Pool Track", 0, SLOT_PAGE_SIZE, true);
+        slots = track.clipLauncherSlotBank();
         target = track.createLauncherCursorClip("groove-pool-clip", "Groove Pool Clip", PAGE_SIZE, 128);
-        sameSlot = target.clipLauncherSlot().createEqualsValue(slot);
+        targetSlot = target.clipLauncherSlot();
+        sameSlot = targetSlot.createEqualsValue(selectedSlot);
+        slotPage = new ArrayList<>(SLOT_PAGE_SIZE);
+        for (int i = 0; i < SLOT_PAGE_SIZE; i++) {
+            var slot = (ClipLauncherSlot) slots.getItemAt(i);
+            var matchesSelection = slot.createEqualsValue(selectedSlot);
+            var matchesTarget = slot.createEqualsValue(targetSlot);
+            slot.sceneIndex().markInterested();
+            slot.hasContent().markInterested();
+            slot.name().markInterested();
+            matchesSelection.markInterested();
+            matchesTarget.markInterested();
+            slotPage.add(new Slot(slot, matchesSelection, matchesTarget));
+        }
 
         selected.exists().markInterested();
-        selectedSlot.markInterested();
+        slotSelected.markInterested();
         selectedName.markInterested();
+        selectedScene.markInterested();
         sameSlot.markInterested();
+        track.isPinned().markInterested();
+        slots.scrollPosition().markInterested();
+        slots.itemCount().markInterested();
         target.exists().markInterested();
         target.isPinned().markInterested();
         target.getPlayStop().markInterested();
@@ -89,31 +123,8 @@ final class LauncherEditing {
         run(reply, () -> {
             switch (request.action()) {
                 case "status" -> reply.complete(status());
-                case "begin" -> begin(reply);
-                case "preview" -> {
-                    checkSession(request.token());
-                    apply(request.notes(), false, reply);
-                }
-                case "cancel" -> {
-                    checkSession(request.token());
-                    List<Edit> saved = original.notes().stream().map(n -> new Edit(n.start(), n.velocity())).toList();
-                    apply(saved, true, reply);
-                }
-                case "commit" -> {
-                    checkSession(request.token());
-                    checkTarget(false);
-                    checkDurationsRestored();
-                    release();
-                    reply.complete(status());
-                }
-                case "abandon" -> {
-                    checkSession(request.token());
-                    if (hasPinnedTarget()) {
-                        throw new IllegalStateException("The original Launcher clip is still pinned. Use Cancel to restore it.");
-                    }
-                    release();
-                    reply.complete(status());
-                }
+                case "prepare" -> prepare(reply);
+                case "apply" -> apply(request, reply);
                 default -> throw new IllegalArgumentException("Unknown edit request.");
             }
         });
@@ -122,25 +133,18 @@ final class LauncherEditing {
     void observeStatus(Runnable changed) {
         var booleanChanged = (BooleanValueChangedCallback) value -> changed.run();
         selected.exists().addValueObserver(booleanChanged);
-        selectedSlot.addValueObserver(booleanChanged);
+        slotSelected.addValueObserver(booleanChanged);
         selectedName.addValueObserver((StringValueChangedCallback) value -> changed.run());
-        sameSlot.addValueObserver(booleanChanged);
-        target.exists().addValueObserver(booleanChanged);
-        target.isPinned().addValueObserver(booleanChanged);
     }
 
     Status status() {
-        boolean available = selected.exists().get() && selectedSlot.get();
-        boolean pinned = hasPinnedTarget();
-        return new Status(available, available ? selectedName.get() : "", original == null ? null : original.token(),
-                available && pinned && sameSlot.get(), pinned);
+        boolean available = selected.exists().get() && slotSelected.get();
+        return new Status(available, available ? selectedName.get() : "");
     }
 
-    private void begin(CompletableFuture<Object> reply) {
+    private void prepare(CompletableFuture<Object> reply) {
         if (original != null) {
-            checkTarget(false);
-            reply.complete(original);
-            return;
+            release();
         }
         if (!status().selected()) {
             throw new IllegalStateException("Select a Launcher MIDI clip in Bitwig.");
@@ -150,29 +154,44 @@ final class LauncherEditing {
                 release();
             }
         });
+        sourceScene = selectedScene.get();
         String name = selectedName.get();
+        track.isPinned().set(true);
         target.selectClip(selected);
         target.isPinned().set(true);
         target.scrollToStep(0);
         viewStart = 0;
         later(reply, () -> {
-            checkTarget(false);
+            checkSource();
             double loopStart = target.getLoopStart().get();
             double loopLength = target.getLoopLength().get();
             double playStop = target.getPlayStop().get();
-            double end = Math.max(playStop, loopStart + loopLength);
-            if (!Double.isFinite(end) || end <= 0 || end * TICKS_PER_BEAT >= Integer.MAX_VALUE
-                    || loopStart < 0 || target.getPlayStart().get() < 0) {
-                throw new IllegalStateException("The selected clip has an unsupported time range.");
-            }
-            int lastStep = Math.max(0, (int) Math.ceil(end * TICKS_PER_BEAT) - 1);
-            readPages(lastStep, new ArrayList<>(), name, loopStart, loopLength, playStop, reply);
+            int lastStep = lastStep(loopStart, loopLength, playStop);
+            readPages(lastStep, new ArrayList<>(), this::checkSource, reply, notes -> {
+                var snapshot = new Snapshot(UUID.randomUUID().toString(), name, loopStart, loopLength, playStop, notes);
+                original = snapshot;
+                host.scheduleTask(() -> {
+                    if (original == snapshot) {
+                        release();
+                    }
+                }, PREPARE_TIMEOUT);
+                reply.complete(snapshot);
+            });
         });
     }
 
-    private void readPages(int lastStep, ArrayList<Note> all, String name, double loopStart, double loopLength,
-                           double playStop, CompletableFuture<Object> reply) {
-        checkTarget(false);
+    private int lastStep(double loopStart, double loopLength, double playStop) {
+        double end = Math.max(playStop, loopStart + loopLength);
+        if (!Double.isFinite(end) || !Double.isFinite(loopStart) || end <= 0 || end * TICKS_PER_BEAT >= Integer.MAX_VALUE
+                || loopStart < 0 || target.getPlayStart().get() < 0) {
+            throw new IllegalStateException("The selected clip has an unsupported time range.");
+        }
+        return Math.max(0, (int) Math.ceil(end * TICKS_PER_BEAT) - 1);
+    }
+
+    private void readPages(int lastStep, ArrayList<Note> all, Runnable checkClip, CompletableFuture<Object> reply,
+                           Consumer<List<Note>> complete) {
+        checkClip.run();
         double offset = viewStart / (double) TICKS_PER_BEAT;
         for (Cell cell : notesInPage) {
             var step = target.getStep(cell.channel(), cell.tick(), cell.pitch());
@@ -183,16 +202,14 @@ final class LauncherEditing {
         }
         if (lastStep - viewStart >= PAGE_SIZE) {
             showWindow(viewStart + PAGE_SIZE, reply,
-                    () -> readPages(lastStep, all, name, loopStart, loopLength, playStop, reply));
+                    () -> readPages(lastStep, all, checkClip, reply, complete));
             return;
         }
         if (all.isEmpty()) {
             throw new IllegalStateException("The selected Launcher clip has no editable MIDI notes.");
         }
         all.sort(Comparator.comparingDouble(Note::start).thenComparingInt(Note::pitch).thenComparingInt(Note::channel));
-        original = new Snapshot(UUID.randomUUID().toString(), name, loopStart, loopLength, playStop, List.copyOf(all));
-        current = all;
-        reply.complete(original);
+        complete.accept(List.copyOf(all));
     }
 
     private void onStep(NoteStep step) {
@@ -204,17 +221,158 @@ final class LauncherEditing {
         }
     }
 
-    private void apply(List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
-        checkTarget(cancel);
-        if (pending.isEmpty()) {
-            applyConfirmed(desired, cancel, reply);
+    private void apply(Request request, CompletableFuture<Object> reply) {
+        if (original == null || !original.token().equals(request.token())) {
+            throw new IllegalStateException("The selected clip could not be prepared. Press Apply again.");
+        }
+        Snapshot source = original;
+        original = null;
+        var result = new CompletableFuture<Object>();
+        result.whenComplete((name, error) -> {
+            boolean copyIssued = destination != null;
+            release();
+            if (error == null) {
+                reply.complete(name);
+            } else if (copyIssued) {
+                reply.completeExceptionally(new IllegalStateException(error.getMessage()
+                        + "\nA new clip may remain in the Launcher.", error));
+            } else {
+                reply.completeExceptionally(error);
+            }
+        });
+        run(result, () -> {
+            checkSource();
+            if (request.groove() == null || request.groove().isBlank()) {
+                throw new IllegalArgumentException("The groove name is empty.");
+            }
+            var writes = planWrites(request.notes(), source.notes());
+            var names = new HashSet<String>();
+            int count = slots.itemCount().get();
+            if (sourceScene >= count) {
+                throw new IllegalStateException("Could not find the original clip in its Launcher track.");
+            }
+            scanSlots(source, writes, request.groove(), 0, count, -1, names, result);
+        });
+    }
+
+    private void scanSlots(Snapshot source, WritePlan writes, String groove, int next, int count, int empty,
+                           Set<String> names, CompletableFuture<Object> reply) {
+        atSlot(next, reply, () -> {
+            checkSource();
+            if (slots.itemCount().get() != count) {
+                throw new IllegalStateException("The Launcher scenes changed during Apply.");
+            }
+            slotAt(next);
+            int end = Math.min(count, slots.scrollPosition().get() + SLOT_PAGE_SIZE);
+            int firstEmpty = empty;
+            for (int scene = next; scene < end; scene++) {
+                Slot slot = slotAt(scene);
+                if (scene == sourceScene && !slot.selected().get()) {
+                    throw new IllegalStateException("Could not identify the original clip's Launcher track.");
+                }
+                if (slot.value().hasContent().get()) {
+                    names.add(slot.value().name().get());
+                } else if (firstEmpty < 0 && scene != sourceScene) {
+                    firstEmpty = scene;
+                }
+            }
+            if (end < count) {
+                scanSlots(source, writes, groove, end, count, firstEmpty, names, reply);
+                return;
+            }
+            if (firstEmpty < 0) {
+                throw new IllegalStateException("This track has no empty Launcher slot.");
+            }
+            int scene = firstEmpty;
+            String name = copyName(source.name(), groove, names);
+            atSlot(scene, reply, () -> copyTo(source, writes, scene, name, reply));
+        });
+    }
+
+    private static String copyName(String source, String groove, Set<String> names) {
+        String base = source.isBlank() ? groove : source + " · " + groove;
+        String name = base;
+        for (int suffix = 2; names.contains(name); suffix++) {
+            name = base + " (" + suffix + ")";
+        }
+        return name;
+    }
+
+    private void atSlot(int scene, CompletableFuture<Object> reply, Runnable action) {
+        int start = slots.scrollPosition().get();
+        if (start <= scene && scene - start < SLOT_PAGE_SIZE) {
+            action.run();
         } else {
-            later(reply, () -> reconcile(true, READBACK_ATTEMPTS, reply, () -> applyConfirmed(desired, cancel, reply)));
+            slots.scrollPosition().set(scene);
+            later(reply, action);
         }
     }
 
-    private void applyConfirmed(List<Edit> desired, boolean cancel, CompletableFuture<Object> reply) {
-        checkTarget(cancel);
+    private Slot slotAt(int scene) {
+        int index = scene - slots.scrollPosition().get();
+        if (index < 0 || index >= SLOT_PAGE_SIZE || slotPage.get(index).value().sceneIndex().get() != scene) {
+            throw new IllegalStateException("Could not locate the requested Launcher slot.");
+        }
+        return slotPage.get(index);
+    }
+
+    private void copyTo(Snapshot source, WritePlan writes, int scene, String name, CompletableFuture<Object> reply) {
+        checkSource();
+        Slot slot = slotAt(scene);
+        if (scene >= slots.itemCount().get() || slot.value().hasContent().get() || slot.selected().get()) {
+            throw new IllegalStateException("The destination Launcher slot is no longer empty.");
+        }
+        destination = new Destination(slot, scene, name);
+        slot.value().replaceInsertionPoint().copySlotsOrScenes(targetSlot);
+        later(reply, () -> {
+            checkPinned();
+            if (!track.isPinned().get() || slotAt(scene) != slot || !slot.value().hasContent().get()) {
+                throw new IllegalStateException("Bitwig did not confirm the Launcher copy.");
+            }
+            if (!sourceSelected() && !slot.selected().get()) {
+                throw new IllegalStateException("The Launcher selection changed during Apply.");
+            }
+            target.isPinned().set(false);
+            if (!slot.selected().get()) {
+                slot.value().select();
+            }
+            later(reply, () -> {
+                if (!track.isPinned().get() || slotAt(scene) != slot || !slot.selected().get()) {
+                    throw new IllegalStateException("Could not select the new Launcher clip.");
+                }
+                target.selectClip(selected);
+                target.isPinned().set(true);
+                target.scrollToStep(0);
+                viewStart = 0;
+                later(reply, () -> writeCopy(source, writes, reply));
+            });
+        });
+    }
+
+    private void writeCopy(Snapshot source, WritePlan writes, CompletableFuture<Object> reply) {
+        checkCopy();
+        double loopStart = target.getLoopStart().get();
+        double loopLength = target.getLoopLength().get();
+        double playStop = target.getPlayStop().get();
+        if (loopStart != source.loopStart() || loopLength != source.loopLength() || playStop != source.length()) {
+            throw new IllegalStateException("The copied clip's time range differs from the source.");
+        }
+        readPages(lastStep(loopStart, loopLength, playStop), new ArrayList<>(), this::checkCopy, reply, notes -> {
+            if (!notes.equals(source.notes())) {
+                throw new IllegalStateException("The copied clip's notes differ from the source snapshot.");
+            }
+            target.setName(destination.name());
+            later(reply, () -> {
+                checkCopy();
+                if (!destination.name().equals(destination.slot().value().name().get())) {
+                    throw new IllegalStateException("Bitwig did not confirm the copied clip's name.");
+                }
+                writeNext(writes.timingWrites(), 0, reply, () -> finishCopy(source, writes, reply));
+            });
+        });
+    }
+
+    private WritePlan planWrites(List<Edit> desired, List<Note> current) {
         if (desired == null || desired.size() != current.size()) {
             throw new IllegalArgumentException("The edit does not match the notes in this session.");
         }
@@ -263,15 +421,15 @@ final class LauncherEditing {
                 throw new IllegalArgumentException("The notes cannot exchange positions in-place on the Bitwig grid.");
             }
         }
-        writeNext(planWrites(ordered, desired), 0, cancel, reply);
+        return planWrites(ordered, desired, current);
     }
 
-    private List<Change> planWrites(List<Change> moves, List<Edit> desired) {
+    private WritePlan planWrites(List<Change> moves, List<Edit> desired, List<Note> current) {
         var changes = new ArrayList<Change>();
         var staged = new ArrayList<>(current);
         if (!moves.isEmpty()) {
             // moveStep can shorten notes of the same pitch and channel, even if those notes do not move.
-            double[] safeLengths = lengthsForMoves(moves);
+            double[] safeLengths = lengthsForMoves(moves, current);
             for (int i = 0; i < safeLengths.length; i++) {
                 planLength(changes, staged, i, safeLengths[i]);
             }
@@ -282,23 +440,77 @@ final class LauncherEditing {
                 staged.set(move.index(), after);
             }
         }
+        return new WritePlan(changes, staged, desired);
+    }
+
+    private void finishCopy(Snapshot source, WritePlan plan, CompletableFuture<Object> reply) {
+        if (plan.timingWrites().isEmpty()) {
+            writeFinishingChanges(source, plan, source.notes(), reply);
+            return;
+        }
+        // Bitwig can change lengths on both moved notes and their neighbors.
+        int end = lastStep(source.loopStart(), source.loopLength(), source.length());
+        for (Note note : plan.positions()) {
+            end = Math.max(end, cell(note.start(), note).tick());
+        }
+        int last = end;
+        showWindow(0, reply, () -> readPages(last, new ArrayList<>(), this::checkCopy, reply,
+                notes -> writeFinishingChanges(source, plan, notes, reply)));
+    }
+
+    private void writeFinishingChanges(Snapshot source, WritePlan plan, List<Note> observed,
+                                       CompletableFuture<Object> reply) {
+        var indices = new HashMap<Cell, Integer>();
+        for (int i = 0; i < plan.positions().size(); i++) {
+            Note note = plan.positions().get(i);
+            indices.put(cell(note.start(), note), i);
+        }
+        if (observed.size() != indices.size()) {
+            throw new IllegalStateException("The copied clip's notes changed during Apply.");
+        }
+        var overlaps = new HashSet<Cell>();
+        var latestEnds = new HashMap<Voice, NoteEnd>();
+        for (Note note : observed) {
+            Cell cell = cell(note.start(), note);
+            Integer index = indices.get(cell);
+            if (index == null || !sameVelocity(note.velocity(), plan.positions().get(index).velocity())) {
+                throw new IllegalStateException("The copied clip's notes changed during Apply.");
+            }
+            var voice = new Voice(cell.pitch(), cell.channel());
+            NoteEnd earlier = latestEnds.get(voice);
+            double end = note.start() + Math.max(note.length(), source.notes().get(index).length());
+            if (earlier != null && earlier.end() - note.start() > DURATION_EPSILON) {
+                overlaps.add(earlier.cell());
+                overlaps.add(cell);
+            }
+            if (earlier == null || end > earlier.end()) {
+                latestEnds.put(voice, new NoteEnd(cell, end));
+            }
+        }
+        var durations = new ArrayList<Change>();
         var velocities = new ArrayList<Change>();
-        for (int i = 0; i < staged.size(); i++) {
-            // Also restore lengths left temporarily shortened by an interrupted Preview.
-            planLength(changes, staged, i, original.notes().get(i).length());
-            Note before = staged.get(i);
-            double velocity = desired.get(i).velocity();
+        for (Note before : observed) {
+            Cell cell = cell(before.start(), before);
+            int i = indices.get(cell);
+            double length = source.notes().get(i).length();
+            // Resizing either note in an overlap can displace a confirmed start in Bitwig.
+            if (!overlaps.contains(cell) && !sameDuration(before.length(), length)) {
+                Note restored = new Note(before.start(), length, before.pitch(), before.channel(), before.velocity());
+                durations.add(new Change(i, before, restored));
+                before = restored;
+            }
+            double velocity = plan.edits().get(i).velocity();
             if (!sameVelocity(before.velocity(), velocity)) {
                 velocities.add(new Change(i, before,
                         new Note(before.start(), before.length(), before.pitch(), before.channel(), velocity)));
             }
         }
         velocities.sort(Comparator.comparingDouble(change -> change.before().start()));
-        changes.addAll(velocities);
-        return changes;
+        durations.addAll(velocities);
+        writeNext(durations, 0, reply, () -> reply.complete(destination.name()));
     }
 
-    private double[] lengthsForMoves(List<Change> moves) {
+    private double[] lengthsForMoves(List<Change> moves, List<Note> current) {
         var byVoice = new HashMap<Voice, TreeMap<Integer, Integer>>();
         double[] lengths = new double[current.size()];
         int maxLengthTicks = 0;
@@ -313,7 +525,7 @@ final class LauncherEditing {
             var lane = byVoice.get(new Voice(move.before().pitch(), move.before().channel()));
             int source = move.from().tick();
             int destination = move.to().tick();
-            // A Preview may already have restored lengths over neighboring note starts.
+            // The source clip can already contain overlapping notes.
             limitOverlaps(lane, lengths, maxLengthTicks, source, move.index());
             lane.remove(source);
             limitOverlaps(lane, lengths, maxLengthTicks, destination, move.index());
@@ -343,33 +555,33 @@ final class LauncherEditing {
         }
     }
 
-    private void writeNext(List<Change> changes, int index, boolean cancel, CompletableFuture<Object> reply) {
+    private void writeNext(List<Change> changes, int index, CompletableFuture<Object> reply, Runnable complete) {
         if (index == changes.size()) {
-            if (cancel) {
-                release();
-            }
-            reply.complete(status());
+            checkCopy();
+            complete.run();
             return;
         }
         Change first = changes.get(index);
         int windowStart = fits(first, viewStart) ? viewStart : windowStart(first);
         int end = batchEnd(changes, index, windowStart);
         showWindow(windowStart, reply, () -> {
-            checkTarget(cancel);
+            checkCopy();
             List<Change> batch = changes.subList(index, end);
             for (Change change : batch) {
                 if (change.moves() && isNote(step(change.to()))) {
                     throw new IllegalStateException("A destination step is occupied. No note at that step was overwritten.");
                 }
-                if (!matches(step(change.from()), change.before())) {
+                if (!matches(step(change.from()), change.before(), change.kind())) {
                     throw new IllegalStateException("A note changed in Bitwig. The requested edit was stopped.");
                 }
             }
             for (Change change : batch) {
-                checkTarget(cancel);
+                checkCopy();
                 issue(change);
             }
-            later(reply, () -> reconcile(false, READBACK_ATTEMPTS, reply, () -> writeNext(changes, end, cancel, reply)));
+            var unconfirmed = new ArrayList<>(batch);
+            later(reply, () -> confirm(unconfirmed, READBACK_ATTEMPTS, reply,
+                    () -> writeNext(changes, end, reply, complete)));
         });
     }
 
@@ -401,8 +613,6 @@ final class LauncherEditing {
     }
 
     private void issue(Change change) {
-        // Put the write on record before calling Bitwig so a failed call or readback can be reconciled later.
-        pending.add(change);
         Cell from = change.from();
         switch (change.kind()) {
             case MOVE -> target.moveStep(from.channel(), from.tick() - viewStart, from.pitch(), change.to().tick() - from.tick(), 0);
@@ -411,40 +621,22 @@ final class LauncherEditing {
         }
     }
 
-    private void reconcile(boolean recovering, int attempts, CompletableFuture<Object> reply, Runnable next) {
-        checkPinned();
-        for (var it = pending.iterator(); it.hasNext();) {
-            Change change = it.next();
-            Readback observed = readback(change);
-            if (observed == Readback.APPLIED) {
-                current.set(change.index(), change.after());
-                it.remove();
-            } else if (recovering && attempts == 1 && observed == Readback.UNCHANGED) {
-                it.remove();
-            }
-        }
-        if (pending.isEmpty()) {
+    private void confirm(List<Change> unconfirmed, int attempts, CompletableFuture<Object> reply, Runnable next) {
+        checkCopy();
+        unconfirmed.removeIf(change -> matches(step(change.to()), change.after(), change.kind())
+                && (!change.moves() || !isNote(step(change.from()))));
+        if (unconfirmed.isEmpty()) {
             next.run();
         } else if (attempts > 1) {
-            later(reply, () -> reconcile(recovering, attempts - 1, reply, next));
+            later(reply, () -> confirm(unconfirmed, attempts - 1, reply, next));
         } else {
-            throw new IllegalStateException("Bitwig's last note changes could not be confirmed. The edit is still open.");
+            String operation = switch (unconfirmed.getFirst().kind()) {
+                case MOVE -> "position";
+                case DURATION -> "length";
+                case VELOCITY -> "velocity";
+            };
+            throw new IllegalStateException("Bitwig did not confirm a note " + operation + " change in the copy.");
         }
-    }
-
-    private Readback readback(Change change) {
-        NoteStep source = step(change.from());
-        if (!change.moves()) {
-            if (matches(source, change.after())) {
-                return Readback.APPLIED;
-            }
-            return matches(source, change.before()) ? Readback.UNCHANGED : Readback.UNCONFIRMED;
-        }
-        NoteStep destination = step(change.to());
-        if (!isNote(source) && matches(destination, change.after())) {
-            return Readback.APPLIED;
-        }
-        return matches(source, change.before()) && !isNote(destination) ? Readback.UNCHANGED : Readback.UNCONFIRMED;
     }
 
     private void showWindow(int wanted, CompletableFuture<Object> reply, Runnable inspect) {
@@ -478,51 +670,45 @@ final class LauncherEditing {
         return Math.abs(first - second) <= DURATION_EPSILON;
     }
 
-    private static boolean matches(NoteStep step, Note note) {
-        return isNote(step) && sameDuration(step.duration(), note.length())
-                && sameVelocity(step.velocity() * 127, note.velocity());
+    private static boolean matches(NoteStep step, Note note, WriteKind kind) {
+        return isNote(step) && sameVelocity(step.velocity() * 127, note.velocity())
+                && (kind == WriteKind.MOVE || sameDuration(step.duration(), note.length()));
     }
 
-    private void checkDurationsRestored() {
-        String message = "Some note lengths still need to be restored. Retry Preview or use Cancel.";
-        if (pending.stream().anyMatch(change -> change.kind() == WriteKind.DURATION)) {
-            throw new IllegalStateException(message);
-        }
-        for (int i = 0; i < current.size(); i++) {
-            if (!sameDuration(current.get(i).length(), original.notes().get(i).length())) {
-                throw new IllegalStateException(message);
-            }
-        }
-    }
-
-    private void checkTarget(boolean restoring) {
+    private void checkSource() {
         checkPinned();
-        if (!restoring && (!sameSlot.get() || !selectedSlot.get())) {
+        if (!track.isPinned().get() || !sourceSelected()) {
             throw new IllegalStateException("The original Launcher clip is no longer selected.");
         }
     }
 
-    private void checkPinned() {
-        if (!hasPinnedTarget()) {
-            throw new IllegalStateException("Bitwig no longer has the original Launcher clip pinned.");
+    private boolean sourceSelected() {
+        return sourceScene >= 0 && selectedScene.get() == sourceScene && slotSelected.get() && sameSlot.get();
+    }
+
+    private void checkCopy() {
+        checkPinned();
+        if (!track.isPinned().get() || slotAt(destination.scene()) != destination.slot()
+                || !destination.slot().targeted().get()) {
+            throw new IllegalStateException("Bitwig no longer has the new Launcher clip pinned.");
         }
     }
 
-    private boolean hasPinnedTarget() {
-        return target.exists().get() && target.isPinned().get();
-    }
-
-    private void checkSession(String token) {
-        if (original == null || !original.token().equals(token)) {
-            throw new IllegalArgumentException("This edit session has ended.");
+    private void checkPinned() {
+        if (!target.exists().get() || !target.isPinned().get()) {
+            throw new IllegalStateException("Bitwig lost the pinned Launcher clip.");
         }
     }
 
     private void release() {
+        if (destination != null && track.isPinned().get() && destination.slot().selected().get()
+                && destination.slot().value().sceneIndex().get() == destination.scene()) {
+            track.selectSlot(sourceScene);
+        }
         target.isPinned().set(false);
+        track.isPinned().set(false);
         original = null;
-        current = null;
-        pending.clear();
+        destination = null;
     }
 
     private void later(CompletableFuture<Object> reply, Runnable action) {

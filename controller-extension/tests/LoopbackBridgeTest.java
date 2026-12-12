@@ -20,13 +20,13 @@ final class LoopbackBridgeTest {
         var wake = new Semaphore(0);
         try (var bridge = new LoopbackBridge(0, directory, wake::release)) {
             bridge.start();
-            UUID.fromString(Files.readString(directory.resolve("bridge-v1")));
+            UUID.fromString(Files.readString(directory.resolve("bridge-v2")));
             try (var client = new Socket("127.0.0.1", bridge.port())) {
                 inputArrived(wake);
                 var peer = bridge.peer();
                 var input = new DataInputStream(client.getInputStream());
                 var output = new DataOutputStream(client.getOutputStream());
-                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip A", null, false, false)));
+                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip A")));
                 client.setSoTimeout(1000);
                 check(read(input).getAsJsonObject("status").get("name").getAsString().equals("Clip A"), "Initial status missing");
                 client.setSoTimeout(650);
@@ -36,29 +36,30 @@ final class LoopbackBridgeTest {
                 } catch (SocketTimeoutException expected) {
                     check(wake.availablePermits() == 0, "Unexpected controller wake while idle");
                 }
-                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip B", "A", false, true)));
+                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(true, "Clip B")));
                 var switched = read(input).getAsJsonObject("status");
                 check(switched.get("name").getAsString().equals("Clip B"), "Status push missing");
-                check(switched.get("targetPinned").getAsBoolean() && !switched.get("targetSelected").getAsBoolean(),
-                        "Status must distinguish the original pin from the current selection");
-                byte[] command = "{\"id\":1,\"action\":\"status\"}".getBytes(StandardCharsets.UTF_8);
+                byte[] command = "{\"id\":1,\"action\":\"apply\",\"token\":\"A\",\"groove\":\"Swing\",\"notes\":[]}"
+                        .getBytes(StandardCharsets.UTF_8);
                 output.writeInt(command.length);
                 output.write(command);
                 inputArrived(wake);
-                check(peer.nextCommand().action().equals("status"), "Request did not reach the controller queue");
+                var request = peer.nextCommand().request();
+                check(request.action().equals("apply") && request.token().equals("A") && request.groove().equals("Swing"),
+                        "Apply request did not reach the controller queue");
                 peer.send(LoopbackBridge.Message.reply(1, "ok", null));
                 check(read(input).get("result").getAsString().equals("ok"), "Request reply missing");
             }
             try (var client = new Socket("127.0.0.1", bridge.port())) {
                 inputArrived(wake);
                 var peer = bridge.peer();
-                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(false, "", null, false, false)));
+                peer.send(LoopbackBridge.Message.event(new LauncherEditing.Status(false, "")));
                 client.setSoTimeout(1000);
                 check(!read(new DataInputStream(client.getInputStream())).getAsJsonObject("status")
                         .get("selected").getAsBoolean(), "Initial status after reconnect missing");
             }
         } finally {
-            check(!Files.exists(directory.resolve("bridge-v1")), "Readiness marker was not removed");
+            check(!Files.exists(directory.resolve("bridge-v2")), "Readiness marker was not removed");
             Files.delete(directory);
         }
         System.out.println("Passed: connection, idle silence, status push, request wakeup, reply, reconnect");

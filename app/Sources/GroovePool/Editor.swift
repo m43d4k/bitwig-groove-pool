@@ -5,24 +5,12 @@ import Observation
 
 @MainActor @Observable
 final class Editor {
-    private struct EditSession {
-        let snapshot: Bridge.Snapshot
-        let random: [(Double, Double)]
-
-        init(snapshot: Bridge.Snapshot) {
-            self.snapshot = snapshot
-            random = snapshot.notes.map { _ in
-                (Double.random(in: -1...1), Double.random(in: -1...1))
-            }
-        }
-    }
-
     var selection: URL? {
         didSet {
             if selection != oldValue { selectTemplate() }
         }
     }
-    var parameters = GrooveParameters()
+    private(set) var parameters = GrooveParameters()
     var alwaysOnTop = false {
         didSet { UserDefaults.standard.set(alwaysOnTop, forKey: "alwaysOnTop") }
     }
@@ -30,17 +18,14 @@ final class Editor {
     private(set) var entries: [TemplateLibrary.Entry] = []
     private(set) var favorites: [TemplateLibrary.Entry] = []
     private(set) var busy = false
+    private(set) var appliedClipName: String?
     private var favoritePaths: Set<String> = []
     private var libraryError: String?
     private var editError: String?
     private let bridge = Bridge()
     private var status: Bridge.Status?
-    private var session: EditSession?
+    private var manualParameters = GrooveParameters()
     private var template: GrooveTemplate?
-    private var previewTemplate: (url: URL, template: GrooveTemplate)?
-    private var queuedPreview = false
-    private var finishing = false
-    private var discardToken: String?
 
     init() {
         let defaults = UserDefaults.standard
@@ -50,47 +35,27 @@ final class Editor {
         if let data = defaults.data(forKey: "parameters"),
            let saved = try? JSONDecoder().decode(GrooveParameters.self, from: data) {
             parameters = saved
+            manualParameters = saved
         }
         reloadLibrary()
     }
 
     var connected: Bool { status != nil }
     var connectionLabel: String { connected ? "Bitwig connected" : "Bitwig disconnected" }
-    var message: String? {
-        if unpinnedEditToken != nil {
-            return editError ?? "Bitwig no longer has the original Launcher clip pinned."
-        }
-        return libraryError ?? editError
-    }
+    var message: String? { libraryError ?? editError }
     var clipLabel: String {
-        if let session { return Self.clipLabel(session.snapshot.name) }
-        if let status, status.selected { return Self.clipLabel(status.name) }
+        if let status, status.selected {
+            return status.name.isEmpty ? "Selected Launcher clip" : "Clip: \(status.name)"
+        }
         return "Select a Launcher MIDI clip"
     }
 
-    var previewLabel: String? {
-        guard session != nil, let previewTemplate, previewTemplate.url != selection else { return nil }
-        return "Previewing: \(previewTemplate.url.deletingPathExtension().lastPathComponent)"
-    }
-
-    var canPreview: Bool { canPreviewClip && template != nil }
-
-    var canPreviewClip: Bool {
-        guard !busy, let status, status.selected else { return false }
-        return status.token == nil || (canCommit && session?.snapshot.token == status.token)
-    }
-
-    var unpinnedEditToken: String? {
-        guard let status, status.targetPinned == false else { return nil }
-        return status.token
-    }
-
-    var canCancel: Bool { !busy && status?.token != nil && unpinnedEditToken == nil }
-    var canCommit: Bool { canCancel && status?.targetSelected == true && discardToken == nil }
+    var canApply: Bool { canApplyToClip && template != nil }
+    var canApplyToClip: Bool { !busy && status?.selected == true }
 
     func watchBitwig() {
         do {
-            try bridge.start { [weak self] status in self?.receiveStatus(status) }
+            try bridge.start { [weak self] status in self?.status = status }
         } catch {
             editError = error.localizedDescription
         }
@@ -101,24 +66,6 @@ final class Editor {
     func reconnect() {
         watchBitwig()
         bridge.reconnect()
-    }
-
-    private func receiveStatus(_ updated: Bridge.Status?) {
-        let previous = status
-        status = updated
-        guard let updated else { return }
-        if let session, updated.token != session.snapshot.token {
-            self.session = nil
-            previewTemplate = nil
-        }
-        if updated.token != discardToken { discardToken = nil }
-        if let token = updated.token, !updated.targetSelected, discardToken == nil {
-            discardToken = token
-            queuedPreview = false
-            cancelAfterSwitch()
-        } else if previous == nil || (previous?.targetPinned == false && updated.targetPinned == true) {
-            cancelAfterSwitch()
-        }
     }
 
     func chooseFolder() {
@@ -187,122 +134,58 @@ final class Editor {
     private func selectTemplate() {
         guard let selection else {
             template = nil
+            parameters = manualParameters
             return
         }
         do {
-            template = try TemplateLibrary.read(at: selection)
+            let loaded = try TemplateLibrary.read(at: selection)
+            template = loaded
+            parameters = loaded.parameters(using: manualParameters)
             libraryError = nil
         } catch {
             template = nil
+            parameters = manualParameters
             libraryError = error.localizedDescription
         }
     }
 
-    func parametersChanged() {
-        if let encoded = try? JSONEncoder().encode(parameters) {
+    func setParameter<Value: Equatable>(_ field: WritableKeyPath<GrooveParameters, Value>, to value: Value) {
+        guard parameters[keyPath: field] != value else { return }
+        parameters[keyPath: field] = value
+        manualParameters[keyPath: field] = value
+        if let encoded = try? JSONEncoder().encode(manualParameters) {
             UserDefaults.standard.set(encoded, forKey: "parameters")
         }
-        guard !finishing, discardToken == nil, previewTemplate != nil,
-              status?.targetSelected == true || (busy && session == nil) else { return }
-        queuePreview(immediate: false)
     }
 
-    func preview() {
-        guard canPreview, let selection, let template else { return }
-        previewTemplate = (selection, template)
-        queuePreview(immediate: true)
-    }
-
-    func preview(_ url: URL) {
-        guard canPreviewClip else { return }
+    func apply(_ url: URL) {
+        guard canApplyToClip else { return }
         selection = url
-        preview()
+        apply()
     }
 
-    func cancel() {
-        guard canCancel else { return }
-        finish("cancel")
-    }
-
-    func commit() {
-        guard canCommit else { return }
-        finish("commit")
-    }
-
-    func endWithoutRestoring(token: String) {
-        guard token == unpinnedEditToken else { return }
-        finish("abandon")
-    }
-
-    private func queuePreview(immediate: Bool) {
-        queuedPreview = true
-        guard !busy else { return }
+    func apply() {
+        guard canApply, let selection, let template else { return }
+        let parameters = self.parameters
+        let groove = selection.deletingPathExtension().lastPathComponent
+        appliedClipName = nil
+        editError = nil
         busy = true
-        Task { await sendPreviews(immediate: immediate) }
-    }
-
-    private func sendPreviews(immediate: Bool) async {
-        defer {
-            busy = false
-            cancelAfterSwitch()
-        }
-        var debounce = !immediate
-        while queuedPreview {
-            if debounce { try? await Task.sleep(for: .milliseconds(180)) }
-            debounce = true
-            guard queuedPreview else { return }
-            queuedPreview = false
-            guard let template = previewTemplate?.template else { return }
+        Task {
+            defer { busy = false }
             do {
-                if session == nil {
-                    _ = try GrooveModel(template: template, parameters: parameters, loopStart: 0)
-                    let snapshot: Bridge.Snapshot = try await bridge.request("begin")
-                    session = EditSession(snapshot: snapshot)
-                }
-                guard discardToken == nil, status?.targetSelected == true, let session else { return }
-                let snapshot = session.snapshot
+                _ = try GrooveModel(template: template, parameters: parameters, loopStart: 0)
+                let snapshot: Bridge.Snapshot = try await bridge.request("prepare")
                 let model = try GrooveModel(template: template, parameters: parameters, loopStart: snapshot.loopStart)
-                let result = zip(snapshot.notes, session.random).map { note, draws in
+                let result = snapshot.notes.map { note in
+                    let draws = (Double.random(in: -1...1), Double.random(in: -1...1))
                     let edited = model.apply(to: GrooveNote(start: note.start, velocity: note.velocity), random: draws)
                     return Bridge.Edit(start: edited.start, velocity: edited.velocity)
                 }
-                let _: Bridge.Status = try await bridge.request("preview", token: snapshot.token, notes: result)
-                editError = nil
-            } catch {
-                if session == nil && status?.token == nil { previewTemplate = nil }
-                editError = error.localizedDescription
-            }
-        }
-    }
-
-    private func cancelAfterSwitch() {
-        guard let discardToken, status?.token == discardToken, canCancel else { return }
-        finish("cancel")
-    }
-
-    private func finish(_ action: String) {
-        guard !busy, let token = status?.token else { return }
-        queuedPreview = false
-        busy = true
-        finishing = true
-        Task {
-            defer {
-                busy = false
-                finishing = false
-                if action != "cancel" { cancelAfterSwitch() }
-            }
-            do {
-                let _: Bridge.Status = try await bridge.request(action, token: token)
-                session = nil
-                previewTemplate = nil
-                editError = nil
+                appliedClipName = try await bridge.request("apply", token: snapshot.token, groove: groove, notes: result)
             } catch {
                 editError = error.localizedDescription
             }
         }
-    }
-
-    private static func clipLabel(_ name: String) -> String {
-        name.isEmpty ? "Selected Launcher clip" : "Clip: \(name)"
     }
 }

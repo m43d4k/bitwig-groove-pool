@@ -52,7 +52,10 @@ final class GrooveCoreTests: XCTestCase {
             <MidiNoteEvent Time="2.375" Velocity="96.5" IsEnabled="true"/>
             <MidiNoteEvent Time="3" Velocity="127" IsEnabled="false"/>
           </Notes></KeyTrack></KeyTracks></Notes>
-        </MidiClip></Value></Clip></Groove></Ableton>
+        </MidiClip></Value></Clip>
+          <Grid Value="4"/><QuantizationAmount Value="100"/><TimingAmount Value="0"/>
+          <RandomAmount Value="25"/><VelocityAmount Value="-60"/>
+        </Groove></Ableton>
         """
         let compressed = try XCTUnwrap(Data(base64Encoded: """
         H4sIAAAAAAAAA21QywqDMBD8FckHuFSpUoiBUqSUPi4V76mmEJomJUbBv68x8VHoJezMZnaGwfuHYEZJgo9aqY4RfBD8Q3BJ\
@@ -68,11 +71,28 @@ final class GrooveCoreTests: XCTestCase {
         XCTAssertEqual(entries.map(\.name), ["Swing"])
         let files = try XCTUnwrap(entries.first?.children)
         XCTAssertEqual(files.map { $0.url.lastPathComponent }, ["Compressed.AGR", "Plain.agr"])
-        for file in files {
-            let template = try TemplateLibrary.read(at: file.url)
+        var manual = GrooveParameters()
+        manual.base = .quarter
+        manual.timing = 80
+        manual.amount = 80
+        var imported = manual
+        imported.base = .sixteenthTriplet
+        imported.quantize = 100
+        imported.timing = 0
+        imported.random = 25
+        imported.velocity = -60
+        for (url, expected) in [(plainFile, imported), (compressedFile, manual)] {
+            let template = try TemplateLibrary.read(at: url)
             XCTAssertEqual(template.loopStart, 2)
             XCTAssertEqual(template.loopEnd, 6)
             XCTAssertEqual(template.notes, [GrooveNote(start: 2.375, velocity: 96.5)])
+            XCTAssertEqual(template.parameters(using: manual), expected)
+        }
+
+        let invalidGrid = xml.replacingOccurrences(of: #"<Grid Value="4"/>"#, with: #"<Grid Value="99"/>"#)
+        try Data(invalidGrid.utf8).write(to: plainFile)
+        XCTAssertThrowsError(try TemplateLibrary.read(at: plainFile)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Grid"))
         }
 
         try compressed.dropLast(8).write(to: compressedFile)

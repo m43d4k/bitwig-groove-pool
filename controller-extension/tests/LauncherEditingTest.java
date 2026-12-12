@@ -27,13 +27,15 @@ import com.bitwig.extension.controller.api.StringValue;
 final class LauncherEditingTest {
     public static void main(String[] args) {
         List<String> tests = args.length == 0
-                ? List.of("velocity", "move", "cancel", "switch", "unpinned", "partial", "delayed", "unknown", "batching",
-                        "dependency", "windows")
+                ? List.of("velocity", "move", "fine-timing", "overlap", "cancel", "switch", "unpinned", "partial",
+                        "delayed", "unknown", "batching", "dependency", "windows")
                 : List.of(args);
         for (String name : tests) {
             switch (name) {
                 case "velocity" -> restoresAfterFailedRead(false);
                 case "move" -> restoresAfterFailedRead(true);
+                case "fine-timing" -> appliesAndRestores808Timing();
+                case "overlap" -> preservesLengthsOfOverlappingNotes();
                 case "cancel" -> retriesAnUnconfirmedCancel();
                 case "switch" -> restoresAcrossWindowsAfterSwitch();
                 case "unpinned" -> refusesToRestoreAnUnpinnedClip();
@@ -57,6 +59,51 @@ final class LauncherEditingTest {
         fixture.originalSlotSelected = false;
         fixture.request("cancel", token, null);
         fixture.checkNotes(Map.of(new Cell(20, 60, 0), 96.0));
+    }
+
+    private static void appliesAndRestores808Timing() {
+        var fixture = new Fixture(Map.of());
+        var original = new Cell((int) Math.round(1 / fixture.stepSize), 60, 0);
+        fixture.notes.put(original, 96.0);
+        String token = fixture.begin().token();
+
+        double grooveStart = 0.9995637175324675;
+        fixture.preview(token, List.of(new LauncherEditing.Edit(grooveStart, 96)));
+        var preview = fixture.notes.keySet().iterator().next();
+        check(preview.tick() < original.tick(), "The 808 groove must move the note ahead of the beat");
+        check(Math.abs(preview.tick() * fixture.stepSize - grooveStart) < 0.00006,
+                "The written position must retain the groove's fine timing");
+
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(Map.of(original, 96.0));
+    }
+
+    private static void preservesLengthsOfOverlappingNotes() {
+        var originals = Map.of(new Cell(0, 17, 0), 100.0, new Cell(9600, 17, 0), 100.0,
+                new Cell(19200, 17, 0), 100.0, new Cell(28800, 17, 0), 100.0);
+        var preview = Map.of(new Cell(0, 17, 0), 100.0, new Cell(9596, 17, 0), 100.0,
+                new Cell(19193, 17, 0), 100.0, new Cell(28789, 17, 0), 100.0);
+        var fixture = new Fixture(originals);
+        originals.keySet().forEach(cell -> fixture.lengths.put(cell, 1.0));
+        String token = fixture.begin().token();
+
+        fixture.preview(token, List.of(edit(0, 100), edit(9596, 100), edit(19193, 100), edit(28789, 100)));
+        fixture.checkNotes(preview);
+        preview.keySet().forEach(cell -> check(fixture.length(cell) == 1, "Preview shortened a note at " + cell));
+
+        fixture.request("cancel", token, null);
+        fixture.checkNotes(originals);
+        originals.keySet().forEach(cell -> check(fixture.length(cell) == 1, "Cancel shortened a note at " + cell));
+
+        String retryToken = fixture.begin().token();
+        fixture.throwOnWrite = fixture.writeCount + 7; // Fail when the first original length is restored.
+        expectFailure(() -> fixture.preview(retryToken, List.of(edit(0, 100), edit(9596, 100), edit(19193, 100), edit(28789, 100))),
+                "Injected write failure");
+        expectFailure(() -> fixture.request("commit", retryToken, null),
+                "Some note lengths still need to be restored. Retry Preview or use Cancel.");
+        fixture.request("cancel", retryToken, null);
+        fixture.checkNotes(originals);
+        originals.keySet().forEach(cell -> check(fixture.length(cell) == 1, "Cancel did not restore length at " + cell));
     }
 
     private static void retriesAnUnconfirmedCancel() {
@@ -136,19 +183,24 @@ final class LauncherEditingTest {
     }
 
     private static void separatesWindows() {
-        var originals = Map.of(new Cell(20, 60, 0), 96.0, new Cell(4088, 60, 0), 90.0, new Cell(4120, 61, 0), 75.0);
+        int edge = Fixture.GRID_WIDTH;
+        var originals = Map.of(new Cell(20, 60, 0), 96.0,
+                new Cell(edge - 8, 60, 0), 90.0, new Cell(edge + 24, 61, 0), 75.0);
         var fixture = new Fixture(originals);
         var snapshot = fixture.begin();
         check(snapshot.notes().size() == originals.size(), "Read all pages of the selected clip");
-        fixture.preview(snapshot.token(), List.of(edit(30, 105), edit(4098, 91), edit(4130, 72)));
-        fixture.checkNotes(Map.of(new Cell(30, 60, 0), 105.0, new Cell(4098, 60, 0), 91.0, new Cell(4130, 61, 0), 72.0));
+        fixture.preview(snapshot.token(), List.of(edit(30, 105), edit(edge + 2, 91), edit(edge + 34, 72)));
+        fixture.checkNotes(Map.of(new Cell(30, 60, 0), 105.0,
+                new Cell(edge + 2, 60, 0), 91.0, new Cell(edge + 34, 61, 0), 72.0));
         fixture.request("cancel", snapshot.token(), null);
         fixture.checkNotes(originals);
     }
 
     private static void restoresAcrossWindowsAfterSwitch() {
-        var originals = Map.of(new Cell(20, 60, 0), 96.0, new Cell(4088, 60, 0), 90.0, new Cell(4120, 61, 0), 75.0);
-        var previews = List.of(edit(30, 105), edit(4098, 91), edit(4130, 72));
+        int edge = Fixture.GRID_WIDTH;
+        var originals = Map.of(new Cell(20, 60, 0), 96.0,
+                new Cell(edge - 8, 60, 0), 90.0, new Cell(edge + 24, 61, 0), 75.0);
+        var previews = List.of(edit(30, 105), edit(edge + 2, 91), edit(edge + 34, 72));
         var fixture = new Fixture(originals);
         String token = fixture.begin().token();
         fixture.preview(token, previews);
@@ -177,7 +229,7 @@ final class LauncherEditingTest {
     }
 
     private static LauncherEditing.Edit edit(int tick, double velocity) {
-        return new LauncherEditing.Edit(tick / 960.0, velocity);
+        return new LauncherEditing.Edit(tick / 9600.0, velocity);
     }
 
     private static void expectFailure(Runnable request, String message) {
@@ -199,8 +251,9 @@ final class LauncherEditingTest {
     private record Cell(int tick, int pitch, int channel) {}
 
     private static final class Fixture {
-        private static final int GRID_WIDTH = 4096;
+        private static final int GRID_WIDTH = 40_960;
         private final Map<Cell, Double> notes;
+        private final Map<Cell, Double> lengths = new HashMap<>();
         private final ArrayDeque<Runnable> scheduled = new ArrayDeque<>();
         private final ArrayDeque<Runnable> writes = new ArrayDeque<>();
         private final LauncherEditing editing;
@@ -215,6 +268,7 @@ final class LauncherEditingTest {
         private int throwOnWrite;
         private int callbacksBeforeWrites;
         private int viewStart;
+        private double stepSize;
 
         Fixture(Map<Cell, Double> originals) {
             notes = new HashMap<>(originals);
@@ -238,7 +292,8 @@ final class LauncherEditingTest {
                 case "isPinned" -> proxy(SettableBooleanValue.class, this::pin);
                 case "getPlayStop", "getLoopLength" -> beatTime(clipLength);
                 case "getPlayStart", "getLoopStart" -> beatTime(0);
-                case "setStepSize", "scrollToKey", "selectClip" -> null;
+                case "setStepSize" -> { stepSize = (double) args[0]; yield null; }
+                case "scrollToKey", "selectClip" -> null;
                 case "scrollToStep" -> {
                     viewStart = (int) args[0];
                     notifyObserver();
@@ -262,9 +317,14 @@ final class LauncherEditingTest {
                     var destination = new Cell(from + (int) args[3], source.pitch(), source.channel());
                     write(() -> {
                         check(!notes.containsKey(destination), "Occupied destination: " + destination);
+                        shortenOverlaps(source);
                         Double velocity = notes.remove(source);
                         check(velocity != null, "Missing source: " + source);
+                        double duration = length(source);
+                        lengths.remove(source);
                         notes.put(destination, velocity);
+                        lengths.put(destination, duration);
+                        shortenOverlaps(destination);
                     });
                     yield null;
                 }
@@ -272,8 +332,9 @@ final class LauncherEditingTest {
             });
             var host = proxy(ControllerHost.class, (method, args) -> switch (method.getName()) {
                 case "createLauncherCursorClip" -> selected;
-                case "createCursorTrack" -> proxy(CursorTrack.class, (trackMethod, ignored) -> {
+                case "createCursorTrack" -> proxy(CursorTrack.class, (trackMethod, trackArgs) -> {
                     check(trackMethod.getName().equals("createLauncherCursorClip"), trackMethod.toString());
+                    check((int) trackArgs[2] == GRID_WIDTH, "Fixture and editor window sizes must agree");
                     return target;
                 });
                 case "scheduleTask" -> {
@@ -299,7 +360,7 @@ final class LauncherEditingTest {
                 case "x" -> cell.tick() - viewStart;
                 case "y" -> cell.pitch();
                 case "channel" -> cell.channel();
-                case "duration" -> 0.0625;
+                case "duration" -> length(cell);
                 case "velocity" -> notes.getOrDefault(cell, 0.0) / 127;
                 case "state" -> enumConstant(method.getReturnType(), notes.containsKey(cell) ? "NoteOn" : "Empty");
                 case "setVelocity" -> {
@@ -307,8 +368,30 @@ final class LauncherEditingTest {
                     write(() -> notes.put(cell, velocity));
                     yield null;
                 }
+                case "setDuration" -> {
+                    double length = (double) args[0];
+                    write(() -> lengths.put(cell, length));
+                    yield null;
+                }
                 default -> throw new AssertionError(method);
             });
+        }
+
+        private double length(Cell cell) {
+            return lengths.getOrDefault(cell, 1.0 / 9600);
+        }
+
+        private void shortenOverlaps(Cell moved) {
+            for (Cell other : notes.keySet()) {
+                if (other.equals(moved) || other.pitch() != moved.pitch() || other.channel() != moved.channel()) {
+                    continue;
+                }
+                Cell first = other.tick() < moved.tick() ? other : moved;
+                double distance = Math.abs(other.tick() - moved.tick()) / 9600.0;
+                if (length(first) > distance) {
+                    lengths.put(first, distance);
+                }
+            }
         }
 
         private void notifyObserver() {

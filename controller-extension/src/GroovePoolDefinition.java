@@ -13,7 +13,7 @@ public final class GroovePoolDefinition extends ControllerExtensionDefinition {
     @Override public String getHardwareVendor() { return "Groove Pool"; }
     @Override public String getHardwareModel() { return getName(); }
     @Override public String getAuthor() { return "Groove Pool"; }
-    @Override public String getVersion() { return "0.1"; }
+    @Override public String getVersion() { return "0.1.1"; }
     @Override public UUID getId() { return UUID.fromString("0ba0d36a-24f8-4fb0-9440-47f98f663597"); }
     @Override public int getRequiredAPIVersion() { return 25; }
     @Override public int getNumMidiInPorts() { return 0; }

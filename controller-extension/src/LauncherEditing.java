@@ -2,9 +2,11 @@ package groovepool;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -18,10 +20,11 @@ import com.bitwig.extension.controller.api.PinnableCursorClip;
 import com.bitwig.extension.controller.api.StringValue;
 
 final class LauncherEditing {
-    private static final int TICKS_PER_BEAT = 960;
-    private static final int PAGE_SIZE = 4096;
+    private static final int TICKS_PER_BEAT = 9600;
+    private static final int PAGE_SIZE = 40_960; // Keep the previous cursor span in beats.
     private static final int SETTLE = 70;
     private static final int READBACK_ATTEMPTS = 3;
+    private static final double DURATION_EPSILON = 0.000001;
     private static final double VELOCITY_EPSILON = 0.00001;
 
     record Request(String action, String token, List<Edit> notes) {}
@@ -30,10 +33,16 @@ final class LauncherEditing {
     record Snapshot(String token, String name, double loopStart, double loopLength, double length, List<Note> notes) {}
     record Status(boolean selected, String name, String token, boolean targetSelected) {}
     private record Cell(int tick, int pitch, int channel) {}
+    private record Voice(int pitch, int channel) {}
+    private enum WriteKind { MOVE, DURATION, VELOCITY }
     private record Change(int index, Note before, Note after) {
         Cell from() { return cell(before.start(), before); }
         Cell to() { return cell(after.start(), after); }
         boolean moves() { return !from().equals(to()); }
+        WriteKind kind() {
+            if (moves()) return WriteKind.MOVE;
+            return before.length() != after.length() ? WriteKind.DURATION : WriteKind.VELOCITY;
+        }
         int firstTick() { return Math.min(from().tick(), to().tick()); }
         int lastTick() { return Math.max(from().tick(), to().tick()); }
     }
@@ -93,6 +102,7 @@ final class LauncherEditing {
                 case "commit" -> {
                     checkSession(request.token());
                     checkTarget(false);
+                    checkDurationsRestored();
                     release();
                     reply.complete(status());
                 }
@@ -200,7 +210,6 @@ final class LauncherEditing {
             throw new IllegalArgumentException("The edit does not match the notes in this session.");
         }
         var planned = new ArrayList<Change>();
-        var velocities = new ArrayList<Change>();
         var positions = new HashSet<Cell>();
         var occupied = new HashSet<Cell>();
         for (int i = 0; i < current.size(); i++) {
@@ -216,20 +225,20 @@ final class LauncherEditing {
             if (!positions.add(destination) || !occupied.add(source)) {
                 throw new IllegalArgumentException("Two notes share the same position, pitch and channel on the Bitwig grid.");
             }
-            Note moved = from;
             if (!source.equals(destination)) {
                 if (Math.abs((long) source.tick() - destination.tick()) >= PAGE_SIZE) {
                     throw new IllegalArgumentException("The note movement is larger than Bitwig's edit window.");
                 }
-                moved = new Note(destination.tick() / (double) TICKS_PER_BEAT,
+                Note moved = new Note(destination.tick() / (double) TICKS_PER_BEAT,
                         from.length(), from.pitch(), from.channel(), from.velocity());
                 planned.add(new Change(i, from, moved));
             }
-            if (!sameVelocity(from.velocity(), edit.velocity())) {
-                velocities.add(new Change(i, moved,
-                        new Note(moved.start(), moved.length(), moved.pitch(), moved.channel(), edit.velocity())));
-            }
         }
+        // Move the leading note in each direction first to avoid running into notes in its own lane.
+        planned.sort(Comparator
+                .comparingInt((Change movement) -> movement.to().tick() < movement.from().tick() ? 0 : 1)
+                .thenComparingInt(movement -> movement.to().tick() < movement.from().tick()
+                        ? movement.from().tick() : -movement.from().tick()));
         var ordered = new ArrayList<Change>();
         while (!planned.isEmpty()) {
             int previousCount = planned.size();
@@ -245,9 +254,84 @@ final class LauncherEditing {
                 throw new IllegalArgumentException("The notes cannot exchange positions in-place on the Bitwig grid.");
             }
         }
+        writeNext(planWrites(ordered, desired), 0, cancel, reply);
+    }
+
+    private List<Change> planWrites(List<Change> moves, List<Edit> desired) {
+        var changes = new ArrayList<Change>();
+        var staged = new ArrayList<>(current);
+        if (!moves.isEmpty()) {
+            // moveStep can shorten notes of the same pitch and channel, even if those notes do not move.
+            double[] safeLengths = lengthsForMoves(moves);
+            for (int i = 0; i < safeLengths.length; i++) {
+                planLength(changes, staged, i, safeLengths[i]);
+            }
+            for (Change move : moves) {
+                Note before = staged.get(move.index());
+                Note after = new Note(move.after().start(), before.length(), before.pitch(), before.channel(), before.velocity());
+                changes.add(new Change(move.index(), before, after));
+                staged.set(move.index(), after);
+            }
+        }
+        var velocities = new ArrayList<Change>();
+        for (int i = 0; i < staged.size(); i++) {
+            // Also restore lengths left temporarily shortened by an interrupted Preview.
+            planLength(changes, staged, i, original.notes().get(i).length());
+            Note before = staged.get(i);
+            double velocity = desired.get(i).velocity();
+            if (!sameVelocity(before.velocity(), velocity)) {
+                velocities.add(new Change(i, before,
+                        new Note(before.start(), before.length(), before.pitch(), before.channel(), velocity)));
+            }
+        }
         velocities.sort(Comparator.comparingDouble(change -> change.before().start()));
-        ordered.addAll(velocities);
-        writeNext(ordered, 0, cancel, reply);
+        changes.addAll(velocities);
+        return changes;
+    }
+
+    private double[] lengthsForMoves(List<Change> moves) {
+        var byVoice = new HashMap<Voice, TreeMap<Integer, Integer>>();
+        double[] lengths = new double[current.size()];
+        int maxLengthTicks = 0;
+        for (int i = 0; i < current.size(); i++) {
+            Note note = current.get(i);
+            byVoice.computeIfAbsent(new Voice(note.pitch(), note.channel()), voice -> new TreeMap<>())
+                    .put(cell(note.start(), note).tick(), i);
+            lengths[i] = note.length();
+            maxLengthTicks = Math.max(maxLengthTicks, (int) Math.ceil(note.length() * TICKS_PER_BEAT));
+        }
+        for (Change move : moves) {
+            var lane = byVoice.get(new Voice(move.before().pitch(), move.before().channel()));
+            int source = move.from().tick();
+            int destination = move.to().tick();
+            // A Preview may already have restored lengths over neighboring note starts.
+            limitOverlaps(lane, lengths, maxLengthTicks, source, move.index());
+            lane.remove(source);
+            limitOverlaps(lane, lengths, maxLengthTicks, destination, move.index());
+            lane.put(destination, move.index());
+        }
+        return lengths;
+    }
+
+    private static void limitOverlaps(TreeMap<Integer, Integer> lane, double[] lengths, int maxLengthTicks,
+                                      int tick, int index) {
+        Integer next = lane.higherKey(tick);
+        if (next != null) {
+            lengths[index] = Math.min(lengths[index], (next - tick) / (double) TICKS_PER_BEAT);
+        }
+        for (var previous : lane.subMap(tick - maxLengthTicks, true, tick, false).entrySet()) {
+            int earlier = previous.getValue();
+            lengths[earlier] = Math.min(lengths[earlier], (tick - previous.getKey()) / (double) TICKS_PER_BEAT);
+        }
+    }
+
+    private static void planLength(List<Change> changes, List<Note> staged, int index, double length) {
+        Note before = staged.get(index);
+        if (!sameDuration(before.length(), length)) {
+            Note after = new Note(before.start(), length, before.pitch(), before.channel(), before.velocity());
+            changes.add(new Change(index, before, after));
+            staged.set(index, after);
+        }
     }
 
     private void writeNext(List<Change> changes, int index, boolean cancel, CompletableFuture<Object> reply) {
@@ -291,11 +375,13 @@ final class LauncherEditing {
 
     private static int batchEnd(List<Change> changes, int start, int windowStart) {
         var touched = new HashSet<Cell>();
+        WriteKind kind = changes.get(start).kind();
         int end = start;
         // Only independent writes can share a readback. A move into another move's source needs a fresh view.
         while (end < changes.size()) {
             Change change = changes.get(end);
-            if (!fits(change, windowStart) || touched.contains(change.from()) || touched.contains(change.to())) {
+            if (kind != change.kind() || !fits(change, windowStart)
+                    || touched.contains(change.from()) || touched.contains(change.to())) {
                 break;
             }
             touched.add(change.from());
@@ -307,14 +393,12 @@ final class LauncherEditing {
 
     private void issue(Change change) {
         // Put the write on record before calling Bitwig so a failed call or readback can be reconciled later.
-        if (change.moves()) {
-            Cell from = change.from();
-            pending.add(change);
-            target.moveStep(from.channel(), from.tick() - viewStart, from.pitch(), change.to().tick() - from.tick(), 0);
-        } else {
-            NoteStep source = step(change.from());
-            pending.add(change);
-            source.setVelocity(change.after().velocity() / 127);
+        pending.add(change);
+        Cell from = change.from();
+        switch (change.kind()) {
+            case MOVE -> target.moveStep(from.channel(), from.tick() - viewStart, from.pitch(), change.to().tick() - from.tick(), 0);
+            case DURATION -> step(from).setDuration(change.after().length());
+            case VELOCITY -> step(from).setVelocity(change.after().velocity() / 127);
         }
     }
 
@@ -381,9 +465,25 @@ final class LauncherEditing {
         return Math.abs(first - second) <= VELOCITY_EPSILON;
     }
 
+    private static boolean sameDuration(double first, double second) {
+        return Math.abs(first - second) <= DURATION_EPSILON;
+    }
+
     private static boolean matches(NoteStep step, Note note) {
-        return isNote(step) && Math.abs(step.duration() - note.length()) <= 1e-6
+        return isNote(step) && sameDuration(step.duration(), note.length())
                 && sameVelocity(step.velocity() * 127, note.velocity());
+    }
+
+    private void checkDurationsRestored() {
+        String message = "Some note lengths still need to be restored. Retry Preview or use Cancel.";
+        if (pending.stream().anyMatch(change -> change.kind() == WriteKind.DURATION)) {
+            throw new IllegalStateException(message);
+        }
+        for (int i = 0; i < current.size(); i++) {
+            if (!sameDuration(current.get(i).length(), original.notes().get(i).length())) {
+                throw new IllegalStateException(message);
+            }
+        }
     }
 
     private void checkTarget(boolean restoring) {

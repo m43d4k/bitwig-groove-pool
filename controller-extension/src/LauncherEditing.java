@@ -82,7 +82,7 @@ final class LauncherEditing {
         slotSelected = selectedSlot.isSelected();
         selectedName = selectedSlot.name();
         selectedScene = selectedSlot.sceneIndex();
-        track = host.createCursorTrack("groove-pool-track", "Groove Pool Track", 0, SLOT_PAGE_SIZE, true);
+        track = host.createCursorTrack("groove-pool-track", "Groove Pool Track", 0, SLOT_PAGE_SIZE, false);
         slots = track.clipLauncherSlotBank();
         target = track.createLauncherCursorClip("groove-pool-clip", "Groove Pool Clip", PAGE_SIZE, 128);
         targetSlot = target.clipLauncherSlot();
@@ -156,6 +156,7 @@ final class LauncherEditing {
         });
         sourceScene = selectedScene.get();
         String name = selectedName.get();
+        track.selectChannel(selected.getTrack());
         track.isPinned().set(true);
         target.selectClip(selected);
         target.isPinned().set(true);
@@ -229,15 +230,22 @@ final class LauncherEditing {
         original = null;
         var result = new CompletableFuture<Object>();
         result.whenComplete((name, error) -> {
-            boolean copyIssued = destination != null;
-            release();
-            if (error == null) {
-                reply.complete(name);
-            } else if (copyIssued) {
-                reply.completeExceptionally(new IllegalStateException(error.getMessage()
-                        + "\nA new clip may remain in the Launcher.", error));
+            Destination copy = destination;
+            boolean restoringSelection = release();
+            Runnable complete = () -> {
+                if (error == null) {
+                    reply.complete(name);
+                } else if (copy != null) {
+                    reply.completeExceptionally(new IllegalStateException(error.getMessage()
+                            + "\nA new clip may remain in the Launcher.", error));
+                } else {
+                    reply.completeExceptionally(error);
+                }
+            };
+            if (restoringSelection) {
+                later(reply, () -> waitForSourceSelection(READBACK_ATTEMPTS, reply, complete));
             } else {
-                reply.completeExceptionally(error);
+                complete.run();
             }
         });
         run(result, () -> {
@@ -700,15 +708,27 @@ final class LauncherEditing {
         }
     }
 
-    private void release() {
-        if (destination != null && track.isPinned().get() && destination.slot().selected().get()
-                && destination.slot().value().sceneIndex().get() == destination.scene()) {
+    private boolean release() {
+        boolean restoreSource = destination != null && track.isPinned().get() && destination.slot().selected().get()
+                && destination.slot().value().sceneIndex().get() == destination.scene();
+        if (restoreSource) {
             track.selectSlot(sourceScene);
         }
         target.isPinned().set(false);
         track.isPinned().set(false);
         original = null;
         destination = null;
+        return restoreSource;
+    }
+
+    private void waitForSourceSelection(int attempts, CompletableFuture<Object> reply, Runnable complete) {
+        boolean restored = selectedScene.get() == sourceScene && slotSelected.get()
+                && !target.isPinned().get() && !track.isPinned().get();
+        if (attempts > 1 && !restored) {
+            later(reply, () -> waitForSourceSelection(attempts - 1, reply, complete));
+            return;
+        }
+        complete.run();
     }
 
     private void later(CompletableFuture<Object> reply, Runnable action) {

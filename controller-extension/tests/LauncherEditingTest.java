@@ -31,16 +31,18 @@ import com.bitwig.extension.controller.api.SettableBeatTimeValue;
 import com.bitwig.extension.controller.api.SettableBooleanValue;
 import com.bitwig.extension.controller.api.SettableIntegerValue;
 import com.bitwig.extension.controller.api.StringValue;
+import com.bitwig.extension.controller.api.Track;
 
 final class LauncherEditingTest {
     public static void main(String[] args) {
         List<String> tests = args.length == 0
-                ? List.of("copy", "full", "switch", "failed", "fine-timing", "overlap", "move-readback",
+                ? List.of("copy", "source-track", "full", "switch", "failed", "fine-timing", "overlap", "move-readback",
                         "delayed", "batching", "dependency", "windows")
                 : List.of(args);
         for (String name : tests) {
             switch (name) {
                 case "copy" -> namesIndependentCopies();
+                case "source-track" -> followsTheSelectedClipsTrack();
                 case "full" -> rejectsFullTrack();
                 case "switch" -> rejectsChangedSelection();
                 case "failed" -> leavesSourceIntactAfterWriteFailure();
@@ -62,7 +64,9 @@ final class LauncherEditingTest {
         var originals = Map.of(cell, 96.0);
         var fixture = new Fixture(originals);
         fixture.selectOnCopy = true;
+        fixture.delayedSourceSelection = true;
         check(fixture.apply(fixture.prepare(), List.of(edit(20, 70))).equals("Fixture · Swing"), "First copy name");
+        check(fixture.selectedScene == 0, "Apply must wait for the source selection to be restored");
         check(fixture.apply(fixture.prepare(), List.of(edit(20, 80))).equals("Fixture · Swing (2)"), "Repeated copy name");
         check(fixture.clips.size() == 3 && fixture.selectedScene == 0, "Keep three clips and select the source");
         check(fixture.clips.get(0).notes.equals(originals), "The source must remain unchanged");
@@ -80,6 +84,17 @@ final class LauncherEditingTest {
         expectFailure(() -> fixture.apply(fixture.prepare(), List.of(edit(20, 70))),
                 "This track has no empty Launcher slot.");
         check(fixture.clips.size() == 1 && fixture.writeCount == 0, "A full track must remain unchanged");
+    }
+
+    private static void followsTheSelectedClipsTrack() {
+        var cell = new Cell(20, 60, 0);
+        var fixture = new Fixture(Map.of(cell, 96.0));
+        fixture.cursorOnSourceTrack = false;
+
+        fixture.apply(fixture.prepare(), List.of(edit(20, 70)));
+
+        fixture.checkNotes(0, Map.of(cell, 96.0));
+        fixture.checkNotes(1, Map.of(cell, 70.0));
     }
 
     private static void rejectsChangedSelection() {
@@ -248,7 +263,9 @@ final class LauncherEditingTest {
         private Set<Cell> visible = Set.of();
         private boolean targetPinned;
         private boolean trackPinned;
+        private boolean cursorOnSourceTrack = true;
         private boolean selectOnCopy;
+        private boolean delayedSourceSelection;
         private int selectedScene;
         private int targetScene;
         private int slotOffset;
@@ -267,6 +284,7 @@ final class LauncherEditingTest {
             double clipLength = originals.keySet().stream().anyMatch(cell -> cell.tick() >= GRID_WIDTH) ? 8 : 4;
             var selectedSlot = launcherSlot(() -> selectedScene);
             var targetSlot = launcherSlot(() -> targetScene);
+            var selectedTrack = proxy(Track.class, (method, args) -> { throw new AssertionError(method); });
             var bank = proxy(ClipLauncherSlotBank.class, (method, args) -> switch (method.getName()) {
                 case "getItemAt" -> launcherSlot(() -> slotOffset + (int) args[0]);
                 case "itemCount" -> integer(() -> sceneCount);
@@ -283,10 +301,11 @@ final class LauncherEditingTest {
             var selected = proxy(Clip.class, (method, args) -> switch (method.getName()) {
                 case "exists" -> booleanValue(clips.containsKey(selectedScene));
                 case "clipLauncherSlot" -> selectedSlot;
+                case "getTrack" -> selectedTrack;
                 default -> throw new AssertionError(method);
             });
             var target = proxy(PinnableCursorClip.class, (method, args) -> switch (method.getName()) {
-                case "exists" -> booleanValue(clips.containsKey(targetScene));
+                case "exists" -> booleanValue(cursorOnSourceTrack && clips.containsKey(targetScene));
                 case "clipLauncherSlot" -> targetSlot;
                 case "isPinned" -> proxy(SettableBooleanValue.class, this::pinTarget);
                 case "getPlayStop", "getLoopLength" -> beatTime(clipLength);
@@ -345,8 +364,21 @@ final class LauncherEditingTest {
                         yield target;
                     }
                     case "clipLauncherSlotBank" -> bank;
+                    case "selectChannel" -> {
+                        check(trackArgs[0] == selectedTrack, "Use the selected Launcher's track");
+                        cursorOnSourceTrack = true;
+                        yield null;
+                    }
                     case "isPinned" -> proxy(SettableBooleanValue.class, this::pinTrack);
-                    case "selectSlot" -> { select((int) trackArgs[0]); yield null; }
+                    case "selectSlot" -> {
+                        int scene = (int) trackArgs[0];
+                        if (delayedSourceSelection) {
+                            scheduled.add(() -> scheduled.add(() -> select(scene)));
+                        } else {
+                            select(scene);
+                        }
+                        yield null;
+                    }
                     default -> throw new AssertionError(trackMethod);
                 });
                 case "scheduleTask" -> {
